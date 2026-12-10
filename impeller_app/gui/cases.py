@@ -5,7 +5,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import pandas as pd
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap, QImageReader
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QPushButton,
@@ -29,6 +29,9 @@ TEXT = {
         "not_found": "该配置中没有找到对应算例", "file": "文件", "bytes": "字节", "modified": "文件更新时间", "image_error": "图片无法解码或尺寸超过预览限制",
         "stage_mismatch": "同名目录属于其他阶段，不能与当前数据记录关联；请打开对应阶段配置。",
         "executed_blades": "执行叶片数（按 runner 取整；上方保留原始输入）",
+        "review": "待审核（仅训练）", "review_action": "审核…",
+        "review_disabled": "审核只作用于当前任务配置的工作目录；正在查看其他配置时不可用。",
+        "review_notice": "略未收敛：续算预算用完后最终 RMS 未达严格阈值但在送审上限内。已提取性能并以降低权重参与代理模型训练，不进入 Pareto 前沿和真实 HV，直到人工接受。",
     },
     "en": {
         "intro": "Inspect DOE and AL cases, parameters, recorded status, convergence evidence and logs. Recorded success and currently verified results are shown separately.",
@@ -42,13 +45,20 @@ TEXT = {
         "not_found": "No matching case in this configuration", "file": "File", "bytes": "Bytes", "modified": "File modified", "image_error": "Image cannot be decoded or exceeds preview dimension limits",
         "stage_mismatch": "The same-named folder belongs to another stage; open that stage's configuration before linking its data.",
         "executed_blades": "Executed blade count (runner rounding; raw input retained above)",
+        "review": "Awaiting review (training only)", "review_action": "Review…",
+        "review_disabled": "Review decisions apply only to the task configuration's workspace; unavailable while inspecting another configuration.",
+        "review_notice": "Nearly converged: after the whole restart budget the final RMS missed the strict threshold but stayed within the review limit. Metrics were extracted and train the surrogate with a reduced weight; the result stays out of the Pareto front and the verified HV until a person accepts it.",
     },
 }
 
 
 class CasesPage(QWidget):
+    #: (source, run_id) of a case awaiting review whose decision the user asked for.
+    review_requested = Signal(str, str)
+
     def __init__(self, config):
         super().__init__()
+        self.decisions_enabled = True
         self.config = config.resolved()
         self.language = "zh"
         self.inventory = None
@@ -77,7 +87,7 @@ class CasesPage(QWidget):
         self.source, self.status = QComboBox(), QComboBox()
         for key in ("all_sources", "doe", "active_learning"):
             self.source.addItem("", key)
-        for key in ("all_status", "succeeded", "failed", "submitted", "canceled", "unknown"):
+        for key in ("all_status", "succeeded", "review", "failed", "submitted", "canceled", "unknown"):
             self.status.addItem("", key)
         self.refresh_button = QPushButton()
         self.refresh_button.clicked.connect(self.refresh)
@@ -106,7 +116,12 @@ class CasesPage(QWidget):
         self.open_button = QPushButton()
         self.open_button.clicked.connect(self._open_folder)
         self.open_button.setEnabled(False)
+        self.review_button = QPushButton()
+        self.review_button.setProperty("role", "primary")
+        self.review_button.clicked.connect(self._request_review)
+        self.review_button.hide()
         header.addWidget(self.selection, 1)
+        header.addWidget(self.review_button)
         header.addWidget(self.open_button)
         detail_layout.addLayout(header)
         self.notice = self._label(detail_layout)
@@ -237,7 +252,7 @@ class CasesPage(QWidget):
 
     def _update_summary(self):
         records = list(self._records.values())
-        self.summary.setText(f"{self.tr('total')}: {self.table.proxy.rowCount()} / {len(records)} · " + " · ".join(f"{self.tr(key)}: {sum(r.status == key for r in records)}" for key in ("succeeded", "failed", "unknown")))
+        self.summary.setText(f"{self.tr('total')}: {self.table.proxy.rowCount()} / {len(records)} · " + " · ".join(f"{self.tr(key)}: {sum(r.status == key for r in records)}" for key in ("succeeded", "review", "failed", "unknown")))
 
     def _restore_table_selection(self):
         if not self._selected_key:
@@ -267,6 +282,7 @@ class CasesPage(QWidget):
         self.image_preview.clear()
         self.preview_info.clear()
         self.open_button.setEnabled(False)
+        self.review_button.hide()
 
     def _load_detail(self, key):
         old_file = self._selected_file if key == self._selected_key else None
@@ -296,7 +312,12 @@ class CasesPage(QWidget):
         record = detail.record
         self.selection.setText(f"{self.tr(record.source)} / {record.run_id}\n{record.path}")
         self.open_button.setEnabled(record.path.is_dir())
-        self.notice.setText(self.tr(detail.result_state) + "\n" + self.tr("audit") + ("\n" + "\n".join(detail.issues) if detail.issues else ""))
+        awaiting = record.status == "review"
+        self.review_button.setVisible(awaiting)
+        self.review_button.setEnabled(awaiting and self.decisions_enabled)
+        self.review_button.setToolTip("" if self.decisions_enabled else self.tr("review_disabled"))
+        state = self.tr("review_notice") if detail.result_state == "review" else self.tr(detail.result_state)
+        self.notice.setText(state + "\n" + self.tr("audit") + ("\n" + "\n".join(detail.issues) if detail.issues else ""))
         blocks = [f"{self.tr('status')}: {TEXT[self.language].get(record.status, record.status)}",
                   f"{self.tr('failure_stage')}: {record.failure_stage or '—'}\n{record.reason}",
                   f"{self.tr('parameters')} ({detail.parameter_source})\n" + json.dumps(detail.parameters, ensure_ascii=False, indent=2),
@@ -366,6 +387,10 @@ class CasesPage(QWidget):
             self.text_preview.setPlainText(value.text if value.kind == "text" else self.tr("binary"))
             self.preview.setCurrentIndex(0)
 
+    def _request_review(self):
+        if self.detail and self.detail.record.status == "review" and self.decisions_enabled:
+            self.review_requested.emit(self.detail.record.source, self.detail.record.run_id)
+
     def _open_folder(self):
         if self.detail and self.detail.record.path.is_dir():
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.detail.record.path))):
@@ -421,6 +446,7 @@ class CasesPage(QWidget):
                 combo.setItemText(index, self.tr(combo.itemData(index)))
         self.refresh_button.setText(self.tr("refresh"))
         self.open_button.setText(self.tr("open"))
+        self.review_button.setText(self.tr("review_action"))
         self.reload_button.setText(self.tr("reload"))
         self.file_filter.setItemText(0, self.tr("files"))
         self.file_filter.setItemText(1, self.tr("log"))

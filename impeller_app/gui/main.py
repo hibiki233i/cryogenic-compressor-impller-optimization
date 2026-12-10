@@ -9,7 +9,8 @@ from pathlib import Path
 os.environ.setdefault("QT_LOGGING_RULES", "qt.text.font.db=false")
 
 from design_variables import load_variable_specs, save_variable_specs
-from ..config import AppConfig, RuntimeSettings, SolverPaths, TipSlipSettings, WorkspacePaths
+from ..config import AppConfig, RuntimeSettings, SolverPaths, TipSlipSettings, WorkspacePaths, review_policy_dict
+from cfx_convergence import ReviewPolicy
 from tip_clearance.tst import MAX_LAYERS, MIN_LAYERS, TstError, read_tip_layers_file
 from ..core import ActiveLearningService, ParetoService, SobolService
 from ..models import TaskResult, TaskUpdate
@@ -18,6 +19,8 @@ from .theme import build_palette, build_stylesheet
 from .live_results import LiveResultsPage
 from .analytics import AnalyticsPage
 from .cases import CasesPage
+from .review_dialog import ReviewDecisionDialog
+import review_records
 from ..core.review_config import load_review_config
 
 try:
@@ -110,6 +113,17 @@ TEXTS = {
         "batch_template": "CFturbo Batch Template",
         "turbogrid_template": "TurboGrid State Template",
         "tip_slip_group": "Tip-clearance slip / temperature-jump correction",
+        "convergence_group": "CFX convergence, restart and review",
+        "cfx_residual_threshold": "Strict RMS threshold",
+        "cfx_max_extra_iterations": "Restart budget (iterations)",
+        "cfx_restart_chunk": "Iterations per restart",
+        "cfx_review_enabled": "Keep nearly converged results for review",
+        "cfx_review_rms_limit": "Review RMS limit",
+        "cfx_review_train_weight": "Review training weight",
+        "cfx_review_history_window": "Residual history window",
+        "convergence_hint": "Final RMS of every equation below the strict threshold: success. Otherwise the run restarts from its .res until the budget is used. If it then finished normally with every RMS within the review limit, it is post-processed and kept as \"review\": it trains the surrogate with the reduced weight but never enters the Pareto front or the verified HV until you accept it in Case browser. Anything else is discarded.",
+        "reassess_runs": "Reassess past discards",
+        "reassess_confirm": "Re-check every case discarded as residual_unconverged against the current review policy? Only CFX-Post runs (never the solver); qualifying cases become \"review\" (training only).",
         "tip_slip_enabled": "Apply tip-clearance correction (Shroud_TipBand + slip / jump walls)",
         "tip_slip_hint": "Each TurboGrid mesh is split into SHROUD_Passage and Shroud_TipBand; the blade tip and the opposite shroud band get Beskok–Karniadakis velocity slip, thermal creep and temperature jump. The main shroud stays a counter-rotating no-slip rough wall.",
         "tip_slip_ccl_template": "Slip CCL template (.ccl / .def)",
@@ -245,6 +259,17 @@ TEXTS = {
         "batch_template": "CFturbo 批处理模板",
         "turbogrid_template": "TurboGrid 状态模板",
         "tip_slip_group": "叶顶间隙滑移 / 温度跳跃修正",
+        "convergence_group": "CFX 收敛判定、续算与送审",
+        "cfx_residual_threshold": "严格残差阈值 (RMS)",
+        "cfx_max_extra_iterations": "续算总预算（步）",
+        "cfx_restart_chunk": "每批续算步数",
+        "cfx_review_enabled": "略未收敛结果送审（参与训练）",
+        "cfx_review_rms_limit": "送审残差上限 (RMS)",
+        "cfx_review_train_weight": "送审样本训练权重",
+        "cfx_review_history_window": "末段残差统计窗口（步）",
+        "convergence_hint": "最终每个方程的 RMS 都低于严格阈值：成功。否则从 .res 续算直到用完预算；续算后正常结束、且所有方程 RMS 都不超过送审上限的结果照常后处理，记为“送审”：以降低的权重参与代理模型训练，但在你于「算例浏览」中人工接受之前，不进入 Pareto 前沿和真实 HV。其余情况丢弃。",
+        "reassess_runs": "复核历史未收敛算例",
+        "reassess_confirm": "按当前送审政策，复核所有因 residual_unconverged 被丢弃的算例？只运行 CFX-Post（不会启动求解器）；符合条件的算例记为“送审”（仅参与训练）。",
         "tip_slip_enabled": "套用叶顶间隙修正（拆分 Shroud_TipBand + 滑移 / 温度跳跃壁面）",
         "tip_slip_hint": "每个 TurboGrid 网格自动拆分为 SHROUD_Passage 与 Shroud_TipBand；叶顶与对侧机匣带施加 Beskok–Karniadakis 速度滑移、热蠕变与温度跳跃，主流道机匣保持反转无滑移粗糙壁。",
         "tip_slip_ccl_template": "滑移 CCL 模板 (.ccl / .def)",
@@ -546,6 +571,7 @@ class MainWindow(QMainWindow):
         self._add_page(self.analytics_page, "tab_analytics")
         self._add_page(self.cases_page, "tab_cases")
         self.analytics_page.case_requested.connect(self._show_case)
+        self.cases_page.review_requested.connect(self._review_case)
         self.review_auto.toggled.connect(self.analytics_page.set_auto_refresh)
         self.review_auto.toggled.connect(self.cases_page.set_auto_refresh)
         for button in (self.validate_button, self.start_doe_button,
@@ -585,6 +611,9 @@ class MainWindow(QMainWindow):
 
     def _set_review_config(self, config, path=None):
         self._review_config, self._review_path = config.resolved(), path
+        # Review decisions write to the task workspace only, never to an inspected one.
+        self.cases_page.decisions_enabled = (
+            self._review_config.workspace.project_root == self.config.resolved().workspace.project_root)
         self.analytics_page.set_config(self._review_config)
         self.cases_page.set_config(self._review_config)
         self._update_review_label()
@@ -594,6 +623,30 @@ class MainWindow(QMainWindow):
 
     def _update_review_label(self):
         self.review_label.setText(f"{self.tr('review_source')}: {self._review_config.workspace.project_root}" + (f"\n{self._review_path}" if self._review_path else ""))
+
+    def _review_case(self, source, run_id):
+        try:
+            config = self._persist_current_config()
+        except ValueError as exc:
+            QMessageBox.warning(self, self.tr("invalid_ranges"), str(exc))
+            return
+        frame = review_records.load_review_records(config.workspace.review_records_csv)
+        rows = frame[(frame.source == source) & (frame.run_id == run_id)] if not frame.empty else frame
+        if rows.empty:
+            QMessageBox.warning(self, self.tr("task_failed"), f"{source}/{run_id}: no review record in "
+                                f"{config.workspace.review_records_csv}")
+            return
+        dialog = ReviewDecisionDialog(rows.iloc[-1].to_dict(), self._language, self)
+        if dialog.exec() != ReviewDecisionDialog.DialogCode.Accepted:
+            return
+        try:
+            result = RunnerAPI(config).review_decision(source, run_id, dialog.decision(), dialog.reason_text())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, self.tr("task_failed"), str(exc))
+            return
+        self.log.appendPlainText(f"[{result.status}] {result.message}")
+        self.cases_page.refresh()
+        self.live_results.refresh_now()
 
     def _show_case(self, source, run_id):
         self.navigation.setCurrentRow(self._tab_indexes["tab_cases"])
@@ -721,12 +774,51 @@ class MainWindow(QMainWindow):
         wrapper.addWidget(self.environment_group)
         wrapper.addWidget(self.solver_group)
         self._build_tip_slip_group(wrapper)
+        self._build_convergence_group(wrapper)
 
         self.validate_button = QPushButton()
         self.validate_button.clicked.connect(self._validate_environment)
         wrapper.addWidget(self.validate_button, alignment=Qt.AlignmentFlag.AlignLeft)
         wrapper.addStretch(1)
         self._add_page(page, "tab_environment")
+
+    def _build_convergence_group(self, wrapper: QVBoxLayout):
+        runtime = self.config.runtime
+        self.convergence_group = QGroupBox()
+        layout = QVBoxLayout(self.convergence_group)
+        self.convergence_hint = QLabel()
+        self.convergence_hint.setObjectName("subtitle")
+        self.convergence_hint.setWordWrap(True)
+        layout.addWidget(self.convergence_hint)
+        form = QFormLayout()
+        layout.addLayout(form)
+        self.cfx_residual_threshold = self._double_spin(runtime.cfx_residual_threshold, 7, 1e-7, 1e-2, 1e-5)
+        self.cfx_max_extra_iterations = QSpinBox()
+        self.cfx_max_extra_iterations.setRange(0, 2000)
+        self.cfx_max_extra_iterations.setSingleStep(100)
+        self.cfx_max_extra_iterations.setValue(runtime.cfx_max_extra_iterations)
+        self.cfx_restart_chunk = QSpinBox()
+        self.cfx_restart_chunk.setRange(1, 2000)
+        self.cfx_restart_chunk.setSingleStep(100)
+        self.cfx_restart_chunk.setValue(runtime.cfx_restart_chunk)
+        self.cfx_review_enabled = QCheckBox()
+        self.cfx_review_enabled.setChecked(bool(runtime.cfx_review_enabled))
+        self.cfx_review_rms_limit = self._double_spin(runtime.cfx_review_rms_limit, 6, 1e-6, 1e-3, 1e-4)
+        self.cfx_review_train_weight = self._double_spin(runtime.cfx_review_train_weight, 2, 0.05, 1.0, 0.05)
+        self.cfx_review_history_window = QSpinBox()
+        self.cfx_review_history_window.setRange(2, 10000)
+        self.cfx_review_history_window.setValue(runtime.cfx_review_history_window)
+        for widget in (self.cfx_review_rms_limit, self.cfx_review_train_weight, self.cfx_review_history_window):
+            self.cfx_review_enabled.toggled.connect(widget.setEnabled)
+            widget.setEnabled(self.cfx_review_enabled.isChecked())
+        self._add_form_row(form, "cfx_residual_threshold", self.cfx_residual_threshold)
+        self._add_form_row(form, "cfx_max_extra_iterations", self.cfx_max_extra_iterations)
+        self._add_form_row(form, "cfx_restart_chunk", self.cfx_restart_chunk)
+        self._add_form_row(form, "cfx_review_enabled", self.cfx_review_enabled)
+        self._add_form_row(form, "cfx_review_rms_limit", self.cfx_review_rms_limit)
+        self._add_form_row(form, "cfx_review_train_weight", self.cfx_review_train_weight)
+        self._add_form_row(form, "cfx_review_history_window", self.cfx_review_history_window)
+        wrapper.addWidget(self.convergence_group)
 
     def _build_tip_slip_group(self, wrapper: QVBoxLayout):
         tip = self.config.tip_slip
@@ -861,8 +953,11 @@ class MainWindow(QMainWindow):
         self.recover_button.clicked.connect(self._recover_doe_runs)
         self.start_doe_button = QPushButton()
         self.start_doe_button.clicked.connect(self._start_doe)
+        self.reassess_button = QPushButton()
+        self.reassess_button.clicked.connect(self._reassess_unconverged)
         row.addWidget(self.recover_button)
         row.addWidget(self.start_doe_button)
+        row.addWidget(self.reassess_button)
         row.addStretch(1)
         layout.addLayout(row)
 
@@ -1092,6 +1187,9 @@ class MainWindow(QMainWindow):
         self.environment_group.setTitle(self.tr("environment_group"))
         self.solver_group.setTitle(self.tr("solver_group"))
         self.tip_slip_group.setTitle(self.tr("tip_slip_group"))
+        self.convergence_group.setTitle(self.tr("convergence_group"))
+        self.convergence_hint.setText(self.tr("convergence_hint"))
+        self.reassess_button.setText(self.tr("reassess_runs"))
         self.tip_slip_enabled.setText(self.tr("tip_slip_enabled"))
         self.tip_slip_hint.setText(self.tr("tip_slip_hint"))
         self.tip_layers_mode.setItemText(0, self.tr("tip_layers_mode_template"))
@@ -1215,9 +1313,13 @@ class MainWindow(QMainWindow):
         )
         runtime = RuntimeSettings(
             cfx_cores=self.cfx_cores.value(),
-            cfx_residual_threshold=self.config.runtime.cfx_residual_threshold,
-            cfx_max_extra_iterations=self.config.runtime.cfx_max_extra_iterations,
-            cfx_restart_chunk=self.config.runtime.cfx_restart_chunk,
+            cfx_residual_threshold=self.cfx_residual_threshold.value(),
+            cfx_max_extra_iterations=self.cfx_max_extra_iterations.value(),
+            cfx_restart_chunk=self.cfx_restart_chunk.value(),
+            cfx_review_enabled=self.cfx_review_enabled.isChecked(),
+            cfx_review_rms_limit=self.cfx_review_rms_limit.value(),
+            cfx_review_train_weight=self.cfx_review_train_weight.value(),
+            cfx_review_history_window=self.cfx_review_history_window.value(),
             rpm=self.config.runtime.rpm,
             mass_flow=self.config.runtime.mass_flow,
             alpha0=self.config.runtime.alpha0,
@@ -1246,6 +1348,9 @@ class MainWindow(QMainWindow):
         )
         if runtime.default_discard_flow_g_s > runtime.default_boundary_flow_g_s:
             raise ValueError("default_discard_flow_g_s must not exceed default_boundary_flow_g_s")
+        if runtime.cfx_review_enabled and runtime.cfx_review_rms_limit <= runtime.cfx_residual_threshold:
+            raise ValueError("cfx_review_rms_limit must exceed cfx_residual_threshold (otherwise nothing can be reviewed)")
+        ReviewPolicy.from_value(review_policy_dict(runtime))
         return AppConfig(solver=solver, workspace=workspace, runtime=runtime,
                          tip_slip=self._current_tip_slip_settings())
 
@@ -1346,6 +1451,15 @@ class MainWindow(QMainWindow):
         if config is None:
             return
         self._run_worker(lambda callback, cancel_event: RunnerAPI(config).recover_runs(progress_callback=callback, cancel_event=cancel_event))
+
+    def _reassess_unconverged(self):
+        config = self._with_config(lambda cfg: cfg)
+        if config is None:
+            return
+        if QMessageBox.question(self, self.tr("reassess_runs"), self.tr("reassess_confirm")) != QMessageBox.StandardButton.Yes:
+            return
+        self._run_worker(lambda callback, cancel_event: RunnerAPI(config).reassess_unconverged_runs(
+            progress_callback=callback, cancel_event=cancel_event))
 
     def _start_doe(self):
         config = self._with_config(lambda cfg: cfg)

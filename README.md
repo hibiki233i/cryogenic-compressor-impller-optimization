@@ -105,7 +105,8 @@ python -m unittest discover -s tests -v
 | `impeller_app/` | 桌面程序本体：配置、任务调度、核心算法服务、界面 |
 | `NN_NSGA2_ActiveLearning_refactored.py` | 优化引擎：模型训练、主动学习、多目标搜索（早期脚本，界面在其外面包了一层） |
 | `DOE.py` | 初始采样流程（早期脚本） |
-| `cfx_runner.py`、`cfx_convergence.py` | 调用 CFX 求解、检查收敛、必要时续算 |
+| `cfx_runner.py`、`cfx_convergence.py` | 调用 CFX 求解、检查收敛、必要时续算；略未收敛结果分类为"送审" |
+| `review_records.py` | 送审结果登记（仅参与训练、不进前沿）与人工接受/否决记录 |
 | `tip_clearance/` | 叶顶间隙修正：拆分 `Shroud_TipBand`、滑移/温度跳跃 CCL、TurboGrid 叶顶层数 |
 | `pareto_front_query.py`、`pareto_export_cft_cases.py` | 在 Pareto 前沿上查询设计点，并导出成 CFturbo 算例 |
 | `prepare_al_stage.py` | 为独立的主动学习实验建立新阶段 |
@@ -122,7 +123,7 @@ python -m unittest discover -s tests -v
 - [使用指南](docs/user_guide.md)：桌面程序怎么用，每一页是做什么的
 - [优化问题说明](docs/optimization_problem.md)：优化什么、限制是什么、数据怎么约定
 - [主动学习说明](docs/active_learning.md)：模型如何挑选下一批要算的设计，如何记录和检验模型的可靠性
-- [CFX 收敛检查与续算](docs/cfx_convergence.md)：怎样判断一个算例"算完了"
+- [CFX 收敛检查、自动续算与送审](docs/cfx_convergence.md)：怎样判断一个算例"算完了"，略未收敛的结果怎样处理
 - [叶顶间隙滑移 / 温度跳跃修正](docs/tip_clearance.md)：`Shroud_TipBand` 拆分、滑移边界、叶顶层数设置
 - [离线复现指南](examples/offline/README.md)：示例数据、参考结果与验收误差
 - [更新记录](docs/changelog.md)：按时间整理的功能变化

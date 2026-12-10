@@ -35,6 +35,10 @@ class WorkspacePaths:
     checkpoint_meta_json: Path = Path("al_checkpoint_meta.json")
     failed_points_npy: Path = Path("failed_points.npy")
     failure_records_csv: Path = Path("failure_records.csv")
+    # Results that missed the strict RMS target by a small margin (status=review):
+    # provisional, down-weighted training labels kept apart from every front.
+    review_records_csv: Path = Path("review_records.csv")
+    review_decisions_json: Path = Path("review_decisions.json")
     hv_history_csv: Path = Path("hv_history.csv")
     hv_plot_png: Path = Path("hv_convergence.png")
     surrogate_metrics_csv: Path = Path("surrogate_validation_history.csv")
@@ -68,6 +72,8 @@ class WorkspacePaths:
             checkpoint_meta_json=_resolve(root, self.checkpoint_meta_json),
             failed_points_npy=_resolve(root, self.failed_points_npy),
             failure_records_csv=_resolve(root, self.failure_records_csv),
+            review_records_csv=_resolve(root, self.review_records_csv),
+            review_decisions_json=_resolve(root, self.review_decisions_json),
             hv_history_csv=_resolve(root, self.hv_history_csv),
             hv_plot_png=_resolve(root, self.hv_plot_png),
             surrogate_metrics_csv=_resolve(root, self.surrogate_metrics_csv),
@@ -96,6 +102,13 @@ class RuntimeSettings:
     cfx_residual_threshold: float = 1e-4
     cfx_max_extra_iterations: int = 1500
     cfx_restart_chunk: int = 500
+    # Review tier: after the whole restart budget, a normally finished run whose
+    # every reported RMS stays within cfx_review_rms_limit is post-processed and
+    # kept as status=review (training only, down-weighted; never in a front).
+    cfx_review_enabled: bool = True
+    cfx_review_rms_limit: float = 1e-3
+    cfx_review_train_weight: float = 0.25
+    cfx_review_history_window: int = 200
     rpm: float = 10000.0
     mass_flow: float = 0.0036
     alpha0: float = 0.0
@@ -208,6 +221,8 @@ class AppConfig:
             "CFX_RESIDUAL_THRESHOLD": float(runtime.cfx_residual_threshold),
             "CFX_MAX_EXTRA_ITERATIONS": int(runtime.cfx_max_extra_iterations),
             "CFX_RESTART_CHUNK": int(runtime.cfx_restart_chunk),
+            "CFX_REVIEW_POLICY": review_policy_dict(runtime),
+            "REVIEW_RECORDS_CSV": str(ws.review_records_csv),
             "CFX_CORES": int(runtime.cfx_cores),
             "CFX_BIN_DIR": str(cfg.solver.cfx_bin_dir),
             "CFX_TEMPLATE": str(cfg.solver.template_cfx),
@@ -282,6 +297,16 @@ class AppConfig:
             runtime=_merge_dataclass(RuntimeSettings, payload.get("runtime", {})),
             tip_slip=_merge_dataclass(TipSlipSettings, payload.get("tip_slip", {})),
         )
+
+
+def review_policy_dict(runtime: RuntimeSettings) -> dict:
+    """The review tier settings in the shape ``cfx_convergence.ReviewPolicy`` takes."""
+    return {
+        "enabled": bool(runtime.cfx_review_enabled),
+        "rms_limit": float(runtime.cfx_review_rms_limit),
+        "train_weight": float(runtime.cfx_review_train_weight),
+        "history_window": int(runtime.cfx_review_history_window),
+    }
 
 
 def default_config_path() -> Path:

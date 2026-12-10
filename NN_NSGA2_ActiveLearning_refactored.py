@@ -31,7 +31,8 @@ from pymoo.indicators.hv import HV
 from cfx_runner import run_cfx_pipeline
 from tip_clearance import case_options, turbogrid_template_for_case
 from impeller_app.core.artifacts import data_digest, stage_info, write_model_manifest
-from cfx_convergence import digest, atomic_json
+from cfx_convergence import digest, atomic_json, ReviewPolicy
+import review_records
 warnings.filterwarnings("ignore", category=UserWarning)
 import joblib
 from pymoo.util.nds.non_dominated_sorting import NonDominatedSorting
@@ -245,6 +246,10 @@ CHECKPOINT_META_PATH = _env_or_default("IMPELLER_CHECKPOINT_META_PATH", "al_chec
 CFX_RESIDUAL_THRESHOLD = 1e-4
 CFX_MAX_EXTRA_ITERATIONS = 1500
 CFX_RESTART_CHUNK = 500
+# Nearly converged results kept for review: down-weighted surrogate labels only,
+# never in the pool checkpoint, the verified HV or a Pareto front.
+CFX_REVIEW_POLICY = {"enabled": True, "rms_limit": 1e-3, "train_weight": 0.25, "history_window": 200}
+REVIEW_RECORDS_CSV = _env_or_default("IMPELLER_REVIEW_RECORDS_CSV", "review_records.csv")
 CFX_CORES = 8
 CFX_BIN_DIR = None
 CFX_TEMPLATE = None
@@ -2004,7 +2009,23 @@ def run_single_cfd(x_cand: np.ndarray, run_id: str, cancel_event=None):
             restart_chunk=CFX_RESTART_CHUNK,
             cancel_event=cancel_event,
             tip_slip=case_options(TIP_SLIP_SETTINGS, tip_clearance_m=param_dict.get("TipClear")),
+            review_policy=CFX_REVIEW_POLICY,
         )
+
+        if not success_cfx and (cfx_res or {}).get("cfd_status") == "review":
+            review_y = np.array([
+                cfx_res['Efficiency'], cfx_res['totalpressureratio'], cfx_res['Power'], cfx_res['MassFlow'],
+            ], dtype=float)
+            if not np.all(np.isfinite(review_y)) or float(review_y[3]) < MIN_DISCARD_FLOW_G_S:
+                return False, None, geometry_summary, {
+                    "stage": "physical_invalid",
+                    "reason": "Review result has nonfinite values or MassFlow below the discard threshold.",
+                }
+            print(f"     [{run_id}] 送审（略未收敛）: {msg}")
+            return False, review_y, geometry_summary, {
+                "stage": "residual_review", "reason": msg, "review": cfx_res.get("review") or {},
+                "case_dir": current_work_dir, "pressure_ratio": float(cfx_res.get("PressureRatio", np.nan)),
+            }
 
         if not success_cfx:
             if msg == "canceled" or _is_cancelled(cancel_event):
@@ -2351,7 +2372,9 @@ def numerical_discard_mask(X_raw):
             return np.zeros(len(X_raw), dtype=bool)
         history = history[history.stage_id.eq(active_stage)]
     key = lambda frame: {tuple(row) for row in np.round(frame[VAR_NAMES].to_numpy(float),10)}
-    rejected = history[history.status.eq("failed") & history.failure_stage.eq("residual_unconverged")]
+    # Kept-for-review results were computed too: re-querying them would only repeat the solve.
+    rejected = history[(history.status.eq("failed") & history.failure_stage.isin(["residual_unconverged", "review_rejected"]))
+                       | history.status.eq("review")]
     successes = history[history.status.eq("success")]
     discarded = key(rejected) - key(successes)
     return np.array([tuple(row) in discarded for row in np.round(X_raw,10)], dtype=bool)
@@ -3083,11 +3106,16 @@ def run_nsga2_only_from_lhs(
         max_weight=CFG.sample_weight_max,
     )
 
+    X_tr, Y_tr, flow_infeasible_tr, train_sample_weights, _ = augment_with_review_labels(
+        X_tr, Y_tr, (Y_pool_surr[train_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
+        train_sample_weights, scaler_X, scaler_Y, exclude=(X_pool, X_test_fixed),
+        sources=None if use_pool_checkpoint else ("doe",),
+    )
     print(f"[NSGA-II] 训练 surrogate | 训练池: {len(X_pool)} | 固定测试集: {len(X_test_fixed)}")
     reg_model, reg_hist = train_regressor(
         X_tr,
         Y_tr,
-        (Y_pool_surr[train_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
+        flow_infeasible_tr,
         X_val,
         Y_val,
         (Y_pool_surr[val_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
@@ -3223,6 +3251,63 @@ def run_nsga2_only_from_lhs(
 # =============================================================================
 # 主流程
 # =============================================================================
+def _review_frame(status, sources=None):
+    try:
+        reader = {"pending": review_records.pending_training_rows, "accepted": review_records.accepted_rows}[status]
+        return reader(REVIEW_RECORDS_CSV, VAR_NAMES, sources)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"  [送审样本] 读取 {REVIEW_RECORDS_CSV} 失败，本轮不使用：{exc}")
+        return pd.DataFrame()
+
+
+def _rows_not_in(frame, *exclude):
+    if frame is None or len(frame) == 0:
+        return frame
+    X = snap_discrete_vars(frame[VAR_NAMES].to_numpy(dtype=float))
+    known = set()
+    for block in exclude:
+        if block is not None and len(block):
+            known |= {tuple(row) for row in np.round(snap_discrete_vars(np.asarray(block, dtype=float)), 10)}
+    keep = np.array([tuple(row) not in known for row in np.round(X, 10)], dtype=bool)
+    out = frame.loc[keep].copy()
+    out[VAR_NAMES] = X[keep]
+    return out.drop_duplicates(subset=VAR_NAMES, keep="last")
+
+
+def merge_accepted_reviews(X_pool, Y_pool, W_pool, X_test_fixed, sources=None):
+    """Results a person accepted after review join the verified pool (and so the fronts)."""
+    accepted = _rows_not_in(_review_frame("accepted", sources), X_pool, X_test_fixed)
+    if accepted is None or len(accepted) == 0:
+        return X_pool, Y_pool, W_pool, 0
+    print(f"[送审样本] {len(accepted)} 个经人工接受的结果并入已验证训练池。")
+    return (np.vstack([X_pool, accepted[VAR_NAMES].to_numpy(float)]),
+            np.vstack([Y_pool, accepted[ALL_OUTPUT_NAMES].to_numpy(float)]),
+            np.append(W_pool, accepted["is_boundary"].to_numpy(float)), len(accepted))
+
+
+def augment_with_review_labels(X_tr, Y_tr, flow_infeasible_tr, sample_weights, scaler_X, scaler_Y,
+                               exclude, sources=None):
+    """Append pending review results as provisional, down-weighted training labels.
+
+    Validation, the fixed test set, the verified HV and every front stay on
+    accepted results only.
+    """
+    policy = ReviewPolicy.from_value(CFX_REVIEW_POLICY)
+    flow_infeasible_tr = np.asarray(flow_infeasible_tr, dtype=float)
+    sample_weights = np.ones(len(X_tr)) if sample_weights is None else np.asarray(sample_weights, dtype=float)
+    pending = _rows_not_in(_review_frame("pending", sources), *exclude) if policy.enabled else None
+    if pending is None or len(pending) == 0:
+        return X_tr, Y_tr, flow_infeasible_tr, sample_weights, 0
+    X_review = pending[VAR_NAMES].to_numpy(float)
+    Y_review = pending[ALL_OUTPUT_NAMES].to_numpy(float)[:, SURROGATE_OUTPUT_IDX]
+    print(f"  [送审样本] {len(pending)} 个略未收敛结果以权重 {policy.train_weight:g} 参与训练（不进前沿/HV）。")
+    return (np.vstack([X_tr, scaler_X.transform(X_review)]),
+            np.vstack([Y_tr, scaler_Y.transform(Y_review)]),
+            np.concatenate([flow_infeasible_tr, (Y_review[:, 2] < BOUNDARY_FLOW_G_S).astype(float)]),
+            np.concatenate([sample_weights, np.full(len(pending), policy.train_weight)]),
+            len(pending))
+
+
 def main_multiobjective_active_learning(
     max_al_iters: int | None = None,
     cancel_event=None,
@@ -3244,7 +3329,11 @@ def main_multiobjective_active_learning(
                              ("default_min_efficiency", MIN_EFFICIENCY),
                              ("optimization_outlet_static_pressure_pa", OPTIMIZATION_P_OUT),
                              ("cfx_residual_threshold", CFX_RESIDUAL_THRESHOLD),
-                             ("cfx_max_extra_iterations", CFX_MAX_EXTRA_ITERATIONS)]:
+                             ("cfx_max_extra_iterations", CFX_MAX_EXTRA_ITERATIONS),
+                             # Stages prepared before the review tier carry none of these keys.
+                             ("cfx_review_enabled", bool(CFX_REVIEW_POLICY.get("enabled", True))),
+                             ("cfx_review_rms_limit", float(CFX_REVIEW_POLICY.get("rms_limit", 1e-3))),
+                             ("cfx_review_train_weight", float(CFX_REVIEW_POLICY.get("train_weight", 0.25)))]:
             if name in expected and expected[name] != actual:
                 raise ValueError("AL experiment protocol changed: " + name)
     if os.path.exists(CHECKPOINT_META_PATH):
@@ -3275,6 +3364,7 @@ def main_multiobjective_active_learning(
         print(f"[断点续跑] 已从训练池 checkpoint 恢复样本: {len(X_pool)}")
     else:
         print(f"[断点续跑] 未找到可用训练池 checkpoint，继续使用 TRAINING_CSV 划分后的训练池: {len(X_pool)}")
+    X_pool, Y_pool, W_pool, _ = merge_accepted_reviews(X_pool, Y_pool, W_pool, X_test_fixed)
 
     # 失败点池：主动学习中动态累积
     failed_points = []
@@ -3422,13 +3512,18 @@ def main_multiobjective_active_learning(
             max_weight=CFG.sample_weight_max,
         )
 
+        X_tr, Y_tr, flow_infeasible_tr, train_sample_weights, n_review_labels = augment_with_review_labels(
+            X_tr, Y_tr, (Y_pool_surr[train_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
+            train_sample_weights, scaler_X, scaler_Y, exclude=(X_pool, X_test_fixed),
+        )
+
         # ---------------------------------------------------------------------
         # 2. 训练性能回归 surrogate
         # ---------------------------------------------------------------------
         reg_model, reg_hist = train_regressor(
             X_tr,
             Y_tr,
-            (Y_pool_surr[train_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
+            flow_infeasible_tr,
             X_val,
             Y_val,
             (Y_pool_surr[val_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
@@ -3554,6 +3649,7 @@ def main_multiobjective_active_learning(
             **fixed_metrics,
             **cv_summary,
             **weight_diagnostics,
+            "provisional_review_labels": int(n_review_labels),
             **local_metrics,
             **hv_review_state,
         }
@@ -3875,6 +3971,8 @@ def main_multiobjective_active_learning(
                         status="succeeded",
                     )
                     break
+                if (failure_info or {}).get("stage") == "residual_review":
+                    break  # nearly converged after the whole budget: kept for review, never retried
                 failure_record = record_run_outcome(
                     FAILURE_RECORDS_CSV,
                     VAR_NAMES,
@@ -3893,8 +3991,54 @@ def main_multiobjective_active_learning(
                     print("     [失败复核] 将原点重试一次，排除偶发软件或求解故障。")
             print_geometry_summary(geometry_summary)
             query_record["evaluation_attempts"] = int(evaluation_attempts)
+            review_info = failure_info if (failure_info or {}).get("stage") == "residual_review" else None
 
-            if success:
+            if review_info is not None and true_y is not None:
+                # Real CFX-Post metrics, but not an accepted result: a provisional,
+                # down-weighted training label read from the review registry. It never
+                # joins X_pool, so the verified HV and every front stay on accepted CFD.
+                review_boundary = infer_boundary_from_outputs(true_y)
+                review_row = {name: float(value) for name, value in zip(VAR_NAMES, x_cand)}
+                review_row.update({
+                    "Efficiency": float(true_y[0]), "totalpressureratio": float(true_y[1]),
+                    "Power": float(true_y[2]), "MassFlow": float(true_y[3]),
+                    "PressureRatio": float(review_info.get("pressure_ratio", np.nan)),
+                    "is_boundary": float(review_boundary),
+                })
+                out_sha256 = ""
+                meta_path = os.path.join(review_info.get("case_dir", ""), "CFX_Results.meta.json")
+                try:
+                    with open(meta_path, encoding="utf-8") as stream:
+                        out_sha256 = str(json.load(stream).get("convergence", {}).get("out_sha256", ""))
+                except (OSError, ValueError):
+                    pass
+                review_records.record_review(
+                    REVIEW_RECORDS_CSV, VAR_NAMES, review_row, source="active_learning", run_id=run_id,
+                    case_dir=review_info.get("case_dir", ""), review=review_info.get("review") or {},
+                    out_sha256=out_sha256,
+                )
+                record_run_outcome(
+                    FAILURE_RECORDS_CSV, VAR_NAMES, x_cand, source="active_learning", run_id=run_id,
+                    status="review", reason=review_info.get("reason", ""),
+                )
+                print(
+                    f"     [送审结果] Eff={true_y[0]*100:.2f}% | PR={true_y[1]:.4f} | MF={true_y[3]:.2f} g/s "
+                    "（仅参与训练，不进前沿/HV，待人工审核）"
+                )
+                true_surr = np.asarray(true_y, dtype=float)[SURROGATE_OUTPUT_IDX]
+                query_record.update({
+                    "status": "review",
+                    "result_valid": False,
+                    "completed_at_utc": utc_timestamp(),
+                    "true_eff": float(true_surr[0]),
+                    "true_pr": float(true_surr[1]),
+                    "true_mf": float(true_surr[2]),
+                    "true_power": float(true_y[2]),
+                    "is_boundary": float(review_boundary),
+                    "failure_stage": "residual_review",
+                    "failure_reason": review_info.get("reason", ""),
+                })
+            elif success:
                 total_success += 1
                 print(
                     f"     [CFD结果] Eff={true_y[0]*100:.2f}% | "

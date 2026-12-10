@@ -8,8 +8,10 @@ import time
 import signal
 import psutil
 import uuid
+import math
 from pathlib import Path
-from cfx_convergence import (inspect_out, latest_pair, restart_ccl, atomic_json, digest, reject_result, legacy_restart_budget)
+from cfx_convergence import (MAX_EXTRA_ITERATIONS, ReviewPolicy, inspect_out, latest_pair, restart_ccl, atomic_json,
+                             digest, reject_result, legacy_restart_budget, review_evidence)
 from tip_clearance import BOUNDARY_MODEL as TIP_SLIP_MODEL, DEFAULT_BOUNDARY_MODEL, TipSlipOptions
 from tip_clearance.pipeline import (REPORT_NAME as TIP_SLIP_REPORT_NAME, SPLIT_GTM_NAME, TipSlipCancelled,
                                     TipSlipError, build_tip_slip_case, load_report as load_tip_slip_report,
@@ -181,43 +183,95 @@ def _result_metadata_path(result_txt):
     return os.path.join(os.path.dirname(os.path.abspath(result_txt)), RESULT_METADATA_FILENAME)
 
 
-def is_current_cfx_result(result_txt, residual_threshold=1e-4, boundary_model=None):
-    """Accept current pressure definition only with final converged OUT/RES evidence.
+def _load_result_metadata(result_txt):
+    try:
+        with open(_result_metadata_path(result_txt), "r", encoding="utf-8") as f:
+            metadata = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    return metadata if isinstance(metadata, dict) else None
 
+
+def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None):
+    """``"success"``, ``"review"`` or None for an extracted CFX result.
+
+    Success needs final converged OUT/RES evidence (or a person's recorded
+    acceptance of a review result). A review result keeps the classification
+    recorded when it was solved; a later policy change does not redo it, but
+    changed OUT/RES evidence or a rejection makes it unusable.
     ``boundary_model`` ("default" / "tip_slip") additionally rejects results that
     were solved with the other wall model; None keeps the historical check.
     """
     if not os.path.exists(result_txt):
-        return False
-    metadata_path = _result_metadata_path(result_txt)
-    if not os.path.exists(metadata_path):
-        return False
-    try:
-        with open(metadata_path, "r", encoding="utf-8") as f:
-            metadata = json.load(f)
-    except (OSError, ValueError, TypeError):
-        return False
+        return None
+    metadata = _load_result_metadata(result_txt)
+    if metadata is None:
+        return None
     root = Path(result_txt).parent
     if (root / "CFX_INVALID.json").exists() or (root / "DOE_INVALID.json").exists():
-        return False
+        return None
     out, res = latest_pair(root)
     if out is None or res is None:
-        return False
-    evidence = inspect_out(out, residual_threshold)
-    if not evidence["accepted"] or max(out.stat().st_mtime_ns, res.stat().st_mtime_ns) > Path(result_txt).stat().st_mtime_ns:
-        return False
+        return None
+    if max(out.stat().st_mtime_ns, res.stat().st_mtime_ns) > Path(result_txt).stat().st_mtime_ns:
+        return None
     proof = metadata.get("convergence", {})
     if proof and (proof.get("out_sha256") != digest(out) or proof.get("res_name") != res.name
                   or proof.get("res_size") != res.stat().st_size
                   or proof.get("res_mtime_ns") != res.stat().st_mtime_ns):
-        return False
+        return None
     if boundary_model is not None and metadata.get("boundary_model", DEFAULT_BOUNDARY_MODEL) != boundary_model:
-        return False
-    return (
+        return None
+    if not (
         int(metadata.get("schema_version", 0)) == RESULT_SCHEMA_VERSION
         and metadata.get("total_pressure_frame") == "stationary"
         and metadata.get("total_pressure_averaging") == "massFlowAve"
-    )
+    ):
+        return None
+    if proof.get("classification") == "review":
+        decision = (metadata.get("review_decision") or {}).get("decision")
+        if not proof.get("review") or decision == "rejected":
+            return None
+        return "success" if decision == "accepted" else "review"
+    if not inspect_out(out, residual_threshold)["accepted"]:
+        return None
+    return "success"
+
+
+def is_current_cfx_result(result_txt, residual_threshold=1e-4, boundary_model=None):
+    """Accept current pressure definition only with final converged OUT/RES evidence.
+
+    A result awaiting review is not current: it may train the surrogate with a
+    reduced weight but is never an accepted (front) result.
+    """
+    return cfx_result_status(result_txt, residual_threshold, boundary_model) == "success"
+
+
+def review_message(convergence):
+    review = (convergence or {}).get("review") or {}
+    above = ", ".join(f"{name} {value:.2g}" for name, value in sorted(review.get("equations_above_threshold", {}).items()))
+    return (f"CFX residual_review: RMS at/above {review.get('threshold', 0):g} on {above or 'n/a'} "
+            f"(each within {review.get('rms_limit', 0):g}) after the restart budget; "
+            "kept for training only, not in the Pareto front until accepted")
+
+
+def read_result_values(result_txt, n_blades):
+    with open(result_txt, "r") as f:
+        data = f.read().strip().split(",")
+    results = {
+        "Efficiency": float(data[0]),               # 无量纲，不乘叶片数
+        "PressureRatio": float(data[1]),            # 无量纲，不乘叶片数
+        "Power": float(data[2]) * n_blades,         # 整机功率 = 单流道 × nBl
+        "MassFlow": float(data[3]) * n_blades,      # 整机流量 = 单流道 × nBl
+        "totalpressureratio": float(data[4]),       # 总压比
+    }
+    if not all(math.isfinite(v) for v in results.values()):
+        raise ValueError("Nonfinite CFX performance result")
+    return results
+
+
+def _review_payload(results, convergence):
+    return {**results, "cfd_status": "review", "review": dict((convergence or {}).get("review") or {})}
 
 
 def _write_result_metadata(result_txt, convergence=None, tip_slip_report=None):
@@ -396,7 +450,10 @@ def _run_monitored_solver(cmd, working_dir, out_file, cancel_event=None):
 
 
 def _solve_to_convergence(working_dir, initial_def, ccl_file, solver, cores,
-                          residual_threshold, max_extra_iterations, restart_chunk, cancel_event=None):
+                          residual_threshold, max_extra_iterations, restart_chunk, cancel_event=None,
+                          review_policy=None):
+    """Return (res, evidence, message); message is "Success" or "Review" when res is set."""
+    review_policy = ReviewPolicy.from_value(review_policy)
     root = Path(working_dir)
     state_path = root / "cfx_convergence_state.json"
     state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else legacy_restart_budget(root)
@@ -413,7 +470,7 @@ def _solve_to_convergence(working_dir, initial_def, ccl_file, solver, cores,
             reason = str(invalid.get('reason',''))
             if '100_percent_wall' in reason or 'blockage' in reason:
                 return None, None, 'Previously confirmed 100%堵塞 (blockage); a new successful rerun is required'
-            if 'residual_unconverged' in reason:
+            if 'residual_unconverged' in reason or 'review_rejected' in reason:
                 return None, None, reason
     if state.get("pending") and latest_out is not None and latest_res is not None and inspect_out(latest_out,residual_threshold)["accepted"]:
         state.pop("pending")
@@ -443,7 +500,7 @@ def _solve_to_convergence(working_dir, initial_def, ccl_file, solver, cores,
             return None, None, "canceled"
         if out is None or res is None or not out.exists() or not res.exists():
             return None, None, "CFX residual_unavailable: latest OUT has no matching RES"
-        evidence = inspect_out(out, residual_threshold)
+        evidence = inspect_out(out, residual_threshold, history_window=review_policy.history_window)
         state['latest_evidence'] = evidence
         atomic_json(state_path, state)
         if evidence['blocked']:
@@ -454,14 +511,26 @@ def _solve_to_convergence(working_dir, initial_def, ccl_file, solver, cores,
             return None, None, solver_exit_failure_message(str(out), 1)
         if not evidence['complete'] or not evidence['finished']:
             return None, None, 'CFX residual_unavailable: incomplete final RMS table or unfinished solver'
+        proof = dict(out_sha256=digest(out), res_name=res.name,
+                     res_size=res.stat().st_size, res_mtime_ns=res.stat().st_mtime_ns,
+                     extra_iterations_reserved=state['extra_iterations_reserved'], policy_version=1)
         if evidence['accepted']:
-            evidence.update(out_sha256=digest(out), res_name=res.name,
-                            res_size=res.stat().st_size,res_mtime_ns=res.stat().st_mtime_ns,
-                            extra_iterations_reserved=state['extra_iterations_reserved'],policy_version=1)
+            evidence.update(proof, classification='converged')
             return str(res), evidence, 'Success'
         remaining = max_extra_iterations - state['extra_iterations_reserved']
         if remaining <= 0:
-            message = f"CFX residual_unconverged: extra iteration budget {max_extra_iterations} exhausted; point discarded"
+            review = review_evidence(evidence, review_policy)
+            if review is not None:
+                # Classified once, here; recorded with the result and never redone by a policy change.
+                evidence.update(proof, classification='review', review=review)
+                state['review'] = review
+                atomic_json(state_path, state)
+                return str(res), evidence, 'Review'
+            limit = review_policy.rms_limit if review_policy.enabled else None
+            detail = ('review disabled' if limit is None
+                      else f"max RMS {evidence['max_rms']:.3g} > review limit {limit:g}")
+            message = (f"CFX residual_unconverged: extra iteration budget {max_extra_iterations} exhausted "
+                       f"({detail}); point discarded")
             reject_result(root, message, evidence)
             return None, None, message
         count = min(restart_chunk, remaining)
@@ -501,6 +570,7 @@ def run_cfx_pipeline(
     max_extra_iterations=1500,
     restart_chunk=500,
     tip_slip=None,
+    review_policy=None,
 ):
     """
     完整的 CFX 自动化流水线：网格替换 -> 求解 -> 结果提取
@@ -509,6 +579,11 @@ def run_cfx_pipeline(
     tip_slip: None/禁用 时沿用模板 .cfx + CFX-Pre 的原有流程；启用时（dict 或
     TipSlipOptions）先从 .gtm 拆分 Shroud_TipBand，再按滑移/温度跳跃模板 CCL
     直接用 cfx5gtmconv 生成并回读校验 .def。
+
+    review_policy: None 保持严格判据（不送审）。启用时，续算预算用完、正常结束且
+    全部方程 RMS 不超过 rms_limit 的结果照常后处理，但返回
+    ``(False, {..., "cfd_status": "review"}, "CFX residual_review: ...")``：
+    只作为降权训练标签，不是成功结果，不进 Pareto 前沿。
     """
     tip_options = TipSlipOptions.from_value(tip_slip)
     boundary_model = TIP_SLIP_MODEL if tip_options is not None else DEFAULT_BOUNDARY_MODEL
@@ -528,21 +603,20 @@ def run_cfx_pipeline(
     # 0-A. 若结果文件已存在，则直接读取返回
     # 与 DOE.py 中的已完成检测配合，避免重复求解。
     # =============================================================================
-    if not (0 < residual_threshold < 1) or not (0 <= max_extra_iterations <= 1500) or restart_chunk <= 0:
+    if (not (0 < residual_threshold < 1) or not (0 <= max_extra_iterations <= MAX_EXTRA_ITERATIONS)
+            or restart_chunk <= 0):
         raise ValueError("Invalid CFX convergence policy")
+    review_policy = ReviewPolicy.from_value(review_policy)
     if _is_cancelled(cancel_event):
         return False, None, "canceled"
-    if is_current_cfx_result(output_txt, residual_threshold, boundary_model=boundary_model):
+    existing_status = cfx_result_status(output_txt, residual_threshold, boundary_model=boundary_model)
+    if existing_status is not None:
         try:
-            with open(output_txt, 'r') as f:
-                data = f.read().strip().split(',')
-            cfx_results = {
-                'Efficiency':    float(data[0]),               # 无量纲，不乘叶片数
-                'PressureRatio': float(data[1]),               # 无量纲，不乘叶片数
-                'Power':         float(data[2]) * n_blades,   # 整机功率 = 单流道 × nBl
-                'MassFlow':      float(data[3]) * n_blades,    # 整机流量 = 单流道 × nBl
-                'totalpressureratio': float(data[4])      # 总压比
-            }
+            cfx_results = read_result_values(output_txt, n_blades)
+            if existing_status == "review":
+                convergence = (_load_result_metadata(output_txt) or {}).get("convergence", {})
+                print(f"[{run_id}] 发现已提取的送审结果（略未收敛），直接返回，不重新求解。")
+                return False, _review_payload(cfx_results, convergence), review_message(convergence)
             print(f"[{run_id}] 发现已提取的结果文件，直接返回，跳过全部计算。")
             return True, cfx_results, "Recovered from existing result"
         except Exception as e:
@@ -634,11 +708,39 @@ write def file
     try:
         res_file, convergence, message = _solve_to_convergence(
             working_dir, def_file, ccl_file, cfx5solve_exe, cores,
-            residual_threshold, max_extra_iterations, restart_chunk, cancel_event)
+            residual_threshold, max_extra_iterations, restart_chunk, cancel_event,
+            review_policy=review_policy)
     except (OSError, ValueError) as exc:
         return False, None, f"CFX convergence check failed: {exc}"
     if res_file is None:
         return False, None, message
+    reviewed = message == "Review"
+    ok, cfx_results, post_message = _post_process(working_dir, run_id, res_file, cfx5post_exe, template_cse,
+                                                  n_blades, cancel_event)
+    if not ok:
+        return False, None, post_message
+    _write_result_metadata(
+        output_txt, convergence,
+        tip_slip_report=load_tip_slip_report(working_dir) if tip_options is not None else None,
+    )
+    if not reviewed:
+        (Path(working_dir) / 'CFX_INVALID.json').unlink(missing_ok=True)
+        (Path(working_dir) / 'DOE_INVALID.json').unlink(missing_ok=True)
+    for f_path in [gtm_file, def_file, os.path.join(working_dir, SPLIT_GTM_NAME)]:
+        try:
+            if os.path.exists(f_path):
+                os.remove(f_path)
+        except OSError:
+            pass
+    if reviewed:
+        print(f"[{run_id}] {review_message(convergence)}")
+        return False, _review_payload(cfx_results, convergence), review_message(convergence)
+    return True, cfx_results, "Success"
+
+
+def _post_process(working_dir, run_id, res_file, cfx5post_exe, template_cse, n_blades, cancel_event=None):
+    """Run CFX-Post on ``res_file`` into a fresh CFX_Results.txt and parse it."""
+    output_txt = os.path.join(working_dir, "CFX_Results.txt")
     # A successful Post must create a fresh file; stale values cannot masquerade as success.
     if os.path.exists(output_txt):
         archive = Path(working_dir) / 'replaced_results' / uuid.uuid4().hex
@@ -651,14 +753,8 @@ write def file
     # 3. CFX-Post：运行宏提取数据
     # ==========================================
     print(f"[{run_id}] 正在提取气动性能参数...")
-    post_cmd = [
-        cfx5post_exe, 
-        "-batch", template_cse, 
-        "-res", res_file
-    ]
-    
     post_ret = _run_cancellable_process(
-        post_cmd,
+        [cfx5post_exe, "-batch", template_cse, "-res", str(res_file)],
         cwd=working_dir,
         cancel_event=cancel_event,
     )
@@ -666,41 +762,78 @@ write def file
         return False, None, "canceled"
     if post_ret != 0:
         return False, None, f"CFX-Post 后处理失败。Exit Code: {post_ret}"
-
     # ==========================================
-    # 4. 读取结果与清理空间
+    # 4. 读取结果
     # ==========================================
-    if os.path.exists(output_txt):
-        try:
-            with open(output_txt, 'r') as f:
-                data = f.read().strip().split(',')
-                # 支持 4 维输出：效率, 压比, 功率, 流量
-                cfx_results = {
-                    'Efficiency': float(data[0]),
-                    'PressureRatio': float(data[1]),
-                    'Power': float(data[2]) * n_blades,      
-                    'MassFlow': float(data[3]) * n_blades,   # 整机流量 = 单流道 × nBl
-                    'totalpressureratio': float(data[4])      # 总压比
-                }
-            if not all(__import__('math').isfinite(v) for v in cfx_results.values()):
-                raise ValueError("Nonfinite CFX performance result")
-            _write_result_metadata(
-                output_txt, convergence,
-                tip_slip_report=load_tip_slip_report(working_dir) if tip_options is not None else None,
-            )
-            (Path(working_dir) / 'CFX_INVALID.json').unlink(missing_ok=True)
-            (Path(working_dir) / 'DOE_INVALID.json').unlink(missing_ok=True)
-
-            for f_path in [gtm_file, def_file, os.path.join(working_dir, SPLIT_GTM_NAME)]:
-                try:
-                    if os.path.exists(f_path):
-                        os.remove(f_path)
-                except OSError:
-                    pass
- 
-            return True, cfx_results, "Success"
- 
-        except Exception as e:
-            return False, None, f"结果文件解析异常: {e}"
-    else:
+    if not os.path.exists(output_txt):
         return False, None, "CFX-Post 执行完毕但未生成结果文本文件"
+    try:
+        return True, read_result_values(output_txt, n_blades), "Success"
+    except Exception as e:
+        return False, None, f"结果文件解析异常: {e}"
+
+
+def reassess_unconverged_case(working_dir, run_id, n_blades=1, cfx_bin_dir=None, template_cse=None,
+                              residual_threshold=1e-4, review_policy=None, cancel_event=None):
+    """Re-classify one historical ``residual_unconverged`` discard under the review policy.
+
+    Never starts the solver. Only a case whose recorded rejection still matches the
+    untouched latest OUT/RES, and whose final table meets the review policy, is
+    post-processed and kept as ``review`` (training only, never a front result).
+    The original rejection is archived, not deleted. Returns the same triple as
+    :func:`run_cfx_pipeline`.
+    """
+    review_policy = ReviewPolicy.from_value(review_policy)
+    root = Path(working_dir)
+    marker = root / 'CFX_INVALID.json'
+    if not review_policy.enabled:
+        return False, None, "review disabled; nothing to reassess"
+    if not marker.exists():
+        return False, None, "no residual_unconverged rejection recorded for this case"
+    try:
+        invalid = json.loads(marker.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        return False, None, f"unreadable CFX_INVALID.json: {exc}"
+    reason = str(invalid.get('reason', ''))
+    if 'residual_unconverged' not in reason or 'exhausted' not in reason:
+        return False, None, f"rejection is not a budget-exhausted residual discard: {reason}"
+    out, res = latest_pair(root)
+    if out is None or res is None:
+        return False, None, "CFX residual_unavailable: latest OUT has no matching RES"
+    recorded_out = str((invalid.get('evidence') or {}).get('out', ''))
+    if Path(recorded_out).name != out.name:
+        return False, None, "the latest OUT is not the one the rejection was based on; inspect the case"
+    if max(out.stat().st_mtime_ns, res.stat().st_mtime_ns) > marker.stat().st_mtime_ns:
+        return False, None, "OUT/RES changed after the rejection; inspect the case"
+    evidence = inspect_out(out, residual_threshold, history_window=review_policy.history_window)
+    review = review_evidence(evidence, review_policy)
+    if review is None:
+        return False, None, f"not within the review policy (max RMS {evidence.get('max_rms')})"
+    if _is_cancelled(cancel_event):
+        return False, None, "canceled"
+    cfx_bin_dir = cfx_bin_dir or _env_or_default("IMPELLER_CFX_BIN_DIR", r"D:\ANSYS Inc\v251\CFX\bin")
+    template_cse = template_cse or _env_or_default("IMPELLER_TEMPLATE_CSE", DEFAULT_TEMPLATE_CSE)
+    ok, results, message = _post_process(str(root), run_id, res, os.path.join(cfx_bin_dir, "cfx5post.exe"),
+                                         template_cse, n_blades, cancel_event)
+    if not ok:
+        return False, None, message
+    state_path = root / "cfx_convergence_state.json"
+    reserved = None
+    if state_path.exists():
+        try:
+            reserved = json.loads(state_path.read_text(encoding="utf-8")).get('extra_iterations_reserved')
+        except (OSError, ValueError):
+            reserved = None
+    evidence.update(out_sha256=digest(out), res_name=res.name, res_size=res.stat().st_size,
+                    res_mtime_ns=res.stat().st_mtime_ns, extra_iterations_reserved=reserved,
+                    policy_version=1, classification='review', review=review,
+                    reassessed_from={'reason': reason, 'rejected_mtime_ns': marker.stat().st_mtime_ns})
+    archive = root / 'reassessed_rejections' / uuid.uuid4().hex
+    archive.mkdir(parents=True)
+    output_txt = root / "CFX_Results.txt"
+    tip_report = load_tip_slip_report(str(root)) if tip_slip_report_path(str(root)).is_file() else None
+    _write_result_metadata(str(output_txt), evidence, tip_slip_report=tip_report)
+    marker.replace(archive / marker.name)
+    # Keep the result newer than its evidence (cfx_result_status checks the order).
+    os.utime(output_txt)
+    return False, _review_payload(results, evidence), review_message(evidence)

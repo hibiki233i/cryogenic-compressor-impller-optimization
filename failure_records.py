@@ -14,6 +14,9 @@ OPERATING_FAILURE_STAGES = frozenset(
     {"fatal_overflow", "blockage", "physical_invalid"}
 )
 NUMERICAL_FAILURE_STAGES = frozenset({"cfx_solver", "residual_unconverged"})
+#: Outcome of a nearly converged result kept for review (see review_records.py):
+#: neither a success nor a failure label.
+REVIEW_STATUS = "review"
 
 
 def _timestamp() -> str:
@@ -95,7 +98,7 @@ def record_run_outcome(
     path = Path(csv_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     status = str(status).strip().lower()
-    if status not in {"failed", "succeeded"}:
+    if status not in {"failed", "succeeded", REVIEW_STATUS}:
         raise ValueError(f"Unsupported run outcome status: {status}")
 
     if path.exists():
@@ -126,7 +129,7 @@ def record_run_outcome(
 
     attempt_count = previous_attempts + 1
     stage = str(failure_stage or "").strip().lower()
-    if status == "succeeded":
+    if status in {"succeeded", REVIEW_STATUS}:
         stage = ""
         is_confirmed = False
         consecutive_failures = 0
@@ -263,6 +266,10 @@ def classify_cfx_failure_stage(reason: str) -> str:
         for token in ("fatal overflow", "floating point overflow", "overflow error")
     ):
         return "fatal_overflow"
+    if "residual_review" in message:
+        return "residual_review"
+    if "review_rejected" in message:
+        return "review_rejected"
     if "residual_unconverged" in message:
         return "residual_unconverged"
     if "residual_unavailable" in message or "convergence" in message:

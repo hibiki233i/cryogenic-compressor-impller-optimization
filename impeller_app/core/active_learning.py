@@ -137,11 +137,17 @@ class ActiveLearningService:
                 max_weight=legacy.CFG.sample_weight_max,
             )
 
-            _emit(progress_callback, "running", "Training surrogate network...")
+            # Pending review results: provisional, down-weighted training labels only.
+            x_tr, y_tr, flow_infeasible_tr, train_weights, review_labels = legacy.augment_with_review_labels(
+                x_tr, y_tr, (y_pool_surr[train_idx, 2] < legacy.BOUNDARY_FLOW_G_S).astype(float),
+                train_weights, scaler_x, scaler_y, exclude=(x_pool, x_test),
+            )
+            _emit(progress_callback, "running", "Training surrogate network..."
+                  + (f" (+{review_labels} review labels, reduced weight)" if review_labels else ""))
             model, history = legacy.train_regressor(
                 x_tr,
                 y_tr,
-                (y_pool_surr[train_idx, 2] < legacy.BOUNDARY_FLOW_G_S).astype(float),
+                flow_infeasible_tr,
                 x_val,
                 y_val,
                 (y_pool_surr[val_idx, 2] < legacy.BOUNDARY_FLOW_G_S).astype(float),
@@ -194,6 +200,7 @@ class ActiveLearningService:
                     **fixed_metrics,
                     **cv_summary,
                     **weight_diagnostics,
+                    "provisional_review_labels": int(review_labels),
                 },
                 key_columns=["iter"],
             )

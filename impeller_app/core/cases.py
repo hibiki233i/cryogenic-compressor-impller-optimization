@@ -10,7 +10,7 @@ import re
 import pandas as pd
 
 from cfx_convergence import inspect_out, latest_pair
-from cfx_runner import is_current_cfx_result, RESULT_METADATA_FILENAME
+from cfx_runner import cfx_result_status, RESULT_METADATA_FILENAME
 from design_variables import load_variable_specs, variable_names
 from ..config import AppConfig
 from .analysis import stable_csv
@@ -250,7 +250,8 @@ class CaseReader:
             if result.exists():
                 detail.result_state = "unverified"
                 before = _stamp(result)
-                if is_current_cfx_result(result, self.config.runtime.cfx_residual_threshold):
+                status = cfx_result_status(result, self.config.runtime.cfx_residual_threshold)
+                if status is not None:
                     nbl = detail.parameters.get("nBl")
                     if nbl is None or not math.isfinite(nbl) or nbl <= 0:
                         raise ValueError("Blade count unavailable; full-impeller flow/power cannot be interpreted")
@@ -271,7 +272,8 @@ class CaseReader:
                                               (values[0], values[1], values[2] * nbl, values[3] * nbl, values[4])))
                     if before != _stamp(result):
                         raise ValueError("CFX results changed during reading")
-                    detail.result_state = "verified"
+                    # A review result has real metrics but is not an accepted (front) result.
+                    detail.result_state = "verified" if status == "success" else "review"
         except (OSError, ValueError, TypeError, KeyError) as exc:
             detail.metrics = {}
             detail.result_state = "unverified"

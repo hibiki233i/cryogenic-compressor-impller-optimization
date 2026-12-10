@@ -2,6 +2,11 @@
 
 Never launches a solver, repairs a file, or treats surrogate predictions as CFD.
 The snapshot reader runs outside the GUI thread and rejects changing files.
+
+A reader keeps the last parsed result per source keyed on (size, mtime) of every
+file it depends on, so an auto-refresh of an unchanged workspace costs a few
+``stat`` calls instead of re-parsing every CSV. ``ResultsSnapshot.signature``
+lets the GUI skip redrawing an unchanged snapshot.
 """
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ from design_variables import (
     load_variable_specs, variable_names, performance_data_metadata_path,
 )
 from ..config import AppConfig
+import review_records
 
 DISPLAY_COLUMNS = ("Efficiency", "totalpressureratio", "MassFlow", "Power", "P_out", "nBl", "is_boundary")
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -45,6 +51,15 @@ class SampleSnapshot:
 
 
 @dataclass
+class ReviewSnapshot:
+    """Results kept for review: training-only labels, never part of a front."""
+    pending: int = 0
+    accepted: int = 0
+    rejected: int = 0
+    points: list[tuple[float, float]] = field(default_factory=list)
+
+
+@dataclass
 class ResultsSnapshot:
     checked_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     samples: dict[str, SampleSnapshot] = field(default_factory=dict)
@@ -53,6 +68,9 @@ class ResultsSnapshot:
     hv_modified: float | None = None
     stage: str = ""
     issues: list[ResultIssue] = field(default_factory=list)
+    review: ReviewSnapshot | None = None
+    #: File stamps the snapshot was built from; equal signatures mean equal content.
+    signature: tuple | None = None
 
 
 def _stamp(path: Path) -> tuple | None:
@@ -88,26 +106,61 @@ def _csv(path: Path) -> pd.DataFrame:
 class LiveResultsReader:
     def __init__(self, config: AppConfig):
         self.config = config.resolved()
+        # Successful parses only: a failed read is retried (and reported) every time.
+        self._cache: dict[str, tuple[tuple, object]] = {}
+
+    def _cached(self, name: str, key: tuple, parse):
+        hit = self._cache.get(name)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        self._cache.pop(name, None)
+        value = parse()
+        self._cache[name] = (key, value)
+        return value
 
     def read(self) -> ResultsSnapshot:
         cfg = self.config
         ws = cfg.workspace
         snapshot = ResultsSnapshot(hv_source=str(ws.hv_history_csv))
+        signature = []
         for name, path in (("doe", ws.training_csv), ("pool", ws.pool_checkpoint_csv)):
             snapshot.samples[name] = SampleSnapshot(source=str(path))
+            key = (_stamp(path), _stamp(performance_data_metadata_path(path)), _stamp(ws.design_variables_json))
+            signature.append(key)
             try:
-                snapshot.samples[name] = self._samples(path)
+                snapshot.samples[name] = self._cached(name, key, lambda path=path: self._samples(path))
             except FileNotFoundError as exc:
                 snapshot.issues.append(ResultIssue(name, "missing", str(exc)))
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 snapshot.issues.append(ResultIssue(name, "unavailable", str(exc)))
+        stage_path = ws.checkpoint_meta_json.parent / "al_stage.json"
+        hv_key = tuple(_stamp(p) for p in (ws.hv_history_csv, ws.checkpoint_meta_json, stage_path))
+        signature.append(hv_key)
         try:
-            self._history(snapshot)
+            snapshot.hv, snapshot.stage, snapshot.hv_modified = self._cached("hv", hv_key, self._history)
         except FileNotFoundError as exc:
             snapshot.issues.append(ResultIssue("hv", "missing", str(exc)))
         except (OSError, ValueError, TypeError, KeyError) as exc:
             snapshot.issues.append(ResultIssue("hv", "unavailable", str(exc)))
+        review_key = (_stamp(ws.review_records_csv),)
+        signature.append(review_key)
+        try:
+            snapshot.review = self._cached("review", review_key, self._review)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            snapshot.issues.append(ResultIssue("review", "unavailable", str(exc)))
+        snapshot.signature = tuple(signature)
         return snapshot
+
+    def _review(self) -> ReviewSnapshot:
+        path = self.config.workspace.review_records_csv
+        if not path.exists():
+            return ReviewSnapshot()
+        counts = review_records.summary(path)
+        names = variable_names(load_variable_specs(self.config.workspace.design_variables_json))
+        pending = review_records.pending_training_rows(path, names)
+        points = list(pending[["Efficiency", "totalpressureratio"]].itertuples(index=False, name=None))[-2000:]
+        return ReviewSnapshot(pending=counts["pending"], accepted=counts["accepted"],
+                              rejected=counts["rejected"], points=points)
 
     def performance_frame(self, path: Path) -> tuple[pd.DataFrame, int, int, float]:
         """Return validated, deduplicated observations for display and analysis."""
@@ -151,7 +204,7 @@ class LiveResultsReader:
             result.rows = list(accepted[list(DISPLAY_COLUMNS)].tail(200).iloc[::-1].itertuples(index=False, name=None))
         return result
 
-    def _history(self, snapshot: ResultsSnapshot) -> None:
+    def _history(self) -> tuple[list, str, float]:
         ws = self.config.workspace
         stage_path = ws.checkpoint_meta_json.parent / "al_stage.json"
         paths = (ws.hv_history_csv, ws.checkpoint_meta_json, stage_path)
@@ -198,6 +251,4 @@ class LiveResultsReader:
             history.append((int(row["iter"]), *values))
         if before != tuple(_stamp(p) for p in paths):
             raise ValueError("HV files changed while reading; retrying on the next refresh")
-        snapshot.hv = history
-        snapshot.stage = str(stage_id)
-        snapshot.hv_modified = ws.hv_history_csv.stat().st_mtime
+        return history, str(stage_id), ws.hv_history_csv.stat().st_mtime
