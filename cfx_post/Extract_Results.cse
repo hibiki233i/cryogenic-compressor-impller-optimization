@@ -21,9 +21,9 @@ END
 ! $Eff = get_num(evaluate("massFlowAve(Isentropic Compression Efficiency)\@R1 Outlet"));
 
 !# Shaft-fluid power from stationary-frame total enthalpy rise
-! $H_in  = get_num(evaluate("massFlowAve(Total Enthalpy in Stn Frame)\@INBlock INFLOW/ 1 [J kg^-1]"));
-! $H_out = get_num(evaluate("massFlowAve(Total Enthalpy in Stn Frame)\@OUTBlock OUTFLOW/ 1 [J kg^-1]"));
-! $mdot  = abs(get_num(evaluate("massFlow()\@INBlock INFLOW/ 1 [kg]")));
+! $H_in  = get_num(evaluate("massFlowAve(Total Enthalpy in Stn Frame)\@R1 Inlet/ 1 [J kg^-1]"));
+! $H_out = get_num(evaluate("massFlowAve(Total Enthalpy in Stn Frame)\@R1 Outlet/ 1 [J kg^-1]"));
+! $mdot  = abs(get_num(evaluate("massFlow()\@R1 Inlet/ 1 [kg]")));
 ! $Power = ($H_out - $H_in) * $mdot;
 
 !# Compressor total-to-total pressure ratio in the stationary (absolute) frame.
