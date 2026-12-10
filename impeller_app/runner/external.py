@@ -15,9 +15,12 @@ import pandas as pd
 import psutil
 from scipy.stats import qmc
 
-from ..config import AppConfig
+from ..config import AppConfig, review_policy_dict
 from ..models import TaskResult, TaskUpdate
-from cfx_runner import is_current_cfx_result, run_cfx_pipeline
+from cfx_convergence import ReviewPolicy
+from cfx_runner import (RESULT_METADATA_FILENAME, cfx_result_status, is_current_cfx_result, read_result_values,
+                        reassess_unconverged_case, run_cfx_pipeline)
+import review_records
 from tip_clearance import (
     BOUNDARY_MODEL as TIP_SLIP_MODEL,
     DEFAULT_BOUNDARY_MODEL,
@@ -109,11 +112,43 @@ class RunnerAPI:
         self.boundary_model = (
             TIP_SLIP_MODEL if TipSlipOptions.from_value(self.tip_slip) is not None else DEFAULT_BOUNDARY_MODEL
         )
+        self.review_policy = ReviewPolicy.from_value(review_policy_dict(self.config.runtime))
 
     def _is_current_result(self, result_txt: Path) -> bool:
         return is_current_cfx_result(
             result_txt, self.config.runtime.cfx_residual_threshold, boundary_model=self.boundary_model
         )
+
+    def _result_status(self, result_txt: Path) -> str | None:
+        return cfx_result_status(
+            result_txt, self.config.runtime.cfx_residual_threshold, boundary_model=self.boundary_model
+        )
+
+    def _record_review(self, sample: dict, run_id: str, working_dir: Path, metrics: dict, message: str,
+                       source: str = "doe") -> dict | None:
+        """Keep a nearly converged result as a provisional training label (never a front result)."""
+        row = self._result_row_from_cfx_metrics(sample, metrics)
+        if row is None:
+            record_run_outcome(self.config.workspace.failure_records_csv, self.variable_names, sample,
+                               source=source, run_id=run_id, status="failed", failure_stage="physical_invalid",
+                               reason="Review result has MassFlow below the discard threshold.")
+            return None
+        metadata_path = working_dir / RESULT_METADATA_FILENAME
+        try:
+            convergence = json.loads(metadata_path.read_text(encoding="utf-8")).get("convergence", {})
+        except (OSError, ValueError):
+            convergence = {}
+        review_records.record_review(
+            self.config.workspace.review_records_csv, self.variable_names, row,
+            source=source, run_id=run_id, case_dir=working_dir,
+            review=metrics.get("review") or convergence.get("review") or {},
+            out_sha256=str(convergence.get("out_sha256", "")),
+        )
+        previous = load_run_outcome(self.config.workspace.failure_records_csv, source=source, run_id=run_id)
+        if previous is None or previous["status"] != "review":  # recovery re-reads it; not a new attempt
+            record_run_outcome(self.config.workspace.failure_records_csv, self.variable_names, sample,
+                               source=source, run_id=run_id, status="review", reason=message)
+        return row
 
     def validate_tip_slip(self) -> tuple[dict, dict]:
         """Return (checked, problems) for the tip-slip correction (empty when disabled)."""
@@ -258,6 +293,7 @@ class RunnerAPI:
                     "partial_runs": recovery["partial_runs"],
                     "reposted_runs": recovery["reposted_runs"],
                     "repost_failed_runs": recovery["repost_failed_runs"],
+                    "review_runs": recovery["review_runs"],
                     "retry_runs": len(recovery["retry_indices"]),
                     "training_csv_backup": recovery["training_csv_backup"],
                     "next_index": recovery["next_index"],
@@ -272,6 +308,7 @@ class RunnerAPI:
                 "partial_runs": recovery["partial_runs"],
                 "reposted_runs": recovery["reposted_runs"],
                 "repost_failed_runs": recovery["repost_failed_runs"],
+                    "review_runs": recovery["review_runs"],
                 "retry_runs": len(recovery["retry_indices"]),
                 "training_csv_backup": recovery["training_csv_backup"],
                 "next_index": recovery["next_index"],
@@ -397,6 +434,7 @@ class RunnerAPI:
         partial_runs = 0
         reposted_runs = 0
         repost_failed_runs = 0
+        review_runs = 0
         retry_indices: list[int] = []
         max_run_idx = -1
         run_dirs = sorted([p for p in runs_dir.glob("Run_*") if p.is_dir()], key=lambda p: int(p.name.split("_")[1]))
@@ -425,7 +463,20 @@ class RunnerAPI:
                 and previous_outcome["failure_stage"] in terminal_failure_stages
             )
             result_txt = run_dir / "CFX_Results.txt"
-            if self._is_current_result(result_txt):
+            result_status = self._result_status(result_txt)
+            if result_status == "review":
+                try:
+                    metrics = read_result_values(result_txt, int(round(float(sample["nBl"]))))
+                    metadata = json.loads((run_dir / RESULT_METADATA_FILENAME).read_text(encoding="utf-8"))
+                    convergence = metadata.get("convergence", {})
+                    self._record_review(sample, run_dir.name, run_dir, {**metrics, "review": convergence.get("review")},
+                                        "CFX residual_review: recovered result awaiting review")
+                    review_runs += 1
+                except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+                    partial_runs += 1
+                    _emit(progress_callback, f"{run_dir.name}: review result unreadable ({exc}); left untouched.")
+                continue
+            if result_status == "success":
                 try:
                     row = self._read_result_file(result_txt, sample)
                     if row is not None:
@@ -444,7 +495,8 @@ class RunnerAPI:
                 except Exception:
                     partial_runs += 1
                     retry_indices.append(idx)
-            elif is_terminal_failure or (previous_outcome is not None and previous_outcome.get("failure_stage") == "residual_unconverged"):
+            elif is_terminal_failure or (previous_outcome is not None and previous_outcome.get("failure_stage")
+                                         in {"residual_unconverged", "review_rejected"}):
                 # Numerical discard is terminal for scheduling, never a physical negative label.
                 partial_runs += 1
                 _emit(
@@ -468,6 +520,11 @@ class RunnerAPI:
                 )
                 if cfx_result.status == "canceled":
                     break
+                if cfx_result.status == "review":
+                    partial_runs += 1
+                    if self._record_review(sample, run_dir.name, run_dir, cfx_result.metrics, cfx_result.message):
+                        review_runs += 1
+                    continue
                 if cfx_result.status == "succeeded":
                     row = self._result_row_from_cfx_metrics(sample, cfx_result.metrics)
                     if row is not None:
@@ -510,6 +567,7 @@ class RunnerAPI:
             "partial_runs": partial_runs,
             "reposted_runs": reposted_runs,
             "repost_failed_runs": repost_failed_runs,
+            "review_runs": review_runs,
             "retry_indices": retry_indices,
             "training_csv_backup": backup_path,
             "next_index": max_run_idx + 1,
@@ -571,8 +629,12 @@ class RunnerAPI:
             restart_chunk=self.config.runtime.cfx_restart_chunk,
             cancel_event=cancel_event,
             tip_slip=self._case_tip_slip(sample),
+            review_policy=self.review_policy,
         )
-        status = "succeeded" if success else ("canceled" if message == "canceled" else "failed")
+        if not success and (payload or {}).get("cfd_status") == "review":
+            status = "review"
+        else:
+            status = "succeeded" if success else ("canceled" if message == "canceled" else "failed")
         return TaskResult(status=status, message=message, metrics=payload or {}, artifacts={"working_dir": str(working_dir)})
 
     def _run_streamed_command(self, cmd: list[str], working_dir: Path, progress_callback=None, cancel_event=None) -> tuple[str, str, int]:
@@ -683,6 +745,13 @@ class RunnerAPI:
         if _is_cancelled(cancel_event):
             return TaskResult(status="canceled", message=f"{run_id}: canceled before start.", artifacts={"working_dir": str(working_dir)})
         result_txt = working_dir / "CFX_Results.txt"
+        if not force and self._result_status(result_txt) == "review":
+            cfx_result = self.run_cfx_case(working_dir, run_id, float(sample["P_out"]),
+                                           int(round(float(sample["nBl"]))), cancel_event=cancel_event, sample=sample)
+            if cfx_result.status == "review":
+                self._record_review(sample, run_id, working_dir, cfx_result.metrics, cfx_result.message)
+                return TaskResult(status="review", message=f"{run_id}: {cfx_result.message}",
+                                  metrics=cfx_result.metrics, artifacts={"working_dir": str(working_dir)})
         if not force and self._is_current_result(result_txt):
             row = self._read_result_file(result_txt, sample)
             if row is None:
@@ -728,6 +797,15 @@ class RunnerAPI:
         _emit(progress_callback, f"{run_id}: geometry done, launching CFX...")
         cfx_result = self.run_cfx_case(working_dir, run_id, float(sample["P_out"]), int(round(float(sample["nBl"]))),
                                        cancel_event=cancel_event, sample=sample)
+        if cfx_result.status == "review":
+            # Not a success (does not count toward the DOE target, never in the
+            # training CSV) and not a failure (no retry, no negative label).
+            row = self._record_review(sample, run_id, working_dir, cfx_result.metrics, cfx_result.message)
+            if row is None:
+                return TaskResult(status="failed", message=f"{run_id}: divergent MassFlow, discarded.",
+                                  artifacts={"working_dir": str(working_dir)})
+            return TaskResult(status="review", message=f"{run_id}: {cfx_result.message}", metrics=row,
+                              artifacts={"working_dir": str(working_dir)})
         if cfx_result.status != "succeeded":
             if cfx_result.status == "failed":
                 failure_stage = classify_cfx_failure_stage(cfx_result.message)
@@ -872,4 +950,108 @@ class RunnerAPI:
                 _emit(progress_callback, result.message, progress=completed / max(1, target), metrics={"completed_runs": completed, "target_runs": target})
             else:
                 _emit(progress_callback, result.message, progress=completed / max(1, target))
-        return TaskResult(status="succeeded", message="DOE batch finished.", metrics={"completed_runs": completed, "target_runs": target})
+        pending = review_records.summary(self.config.workspace.review_records_csv)["pending"]
+        return TaskResult(status="succeeded", message="DOE batch finished." + (
+            f" {pending} result(s) await review (training only, not in the Pareto front)." if pending else ""),
+            metrics={"completed_runs": completed, "target_runs": target, "pending_review": pending})
+
+    # ------------------------------------------------------------------ review
+    def _case_root(self, source: str) -> Path:
+        if source == "doe":
+            return self.config.workspace.doe_runs_dir
+        if source == "active_learning":
+            return self.config.workspace.active_learning_runs_dir
+        raise ValueError(f"Unknown case source: {source}")
+
+    def _sample_from_records(self, source: str, run_id: str, working_dir: Path) -> dict | None:
+        sample = self._read_run_sample(working_dir)
+        if sample is not None:
+            return sample
+        outcome = load_run_outcome(self.config.workspace.failure_records_csv, source=source, run_id=run_id)
+        if outcome is None:
+            return None
+        try:
+            return {name: float(outcome[name]) for name in self.variable_names}
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def review_decision(self, source: str, run_id: str, decision: str, reason: str) -> TaskResult:
+        """Accept (becomes a success, may enter the fronts) or reject (out of training) one review result."""
+        ws = self.config.workspace
+        record = review_records.decide_review(
+            ws.review_records_csv, ws.review_decisions_json, source=source, run_id=run_id,
+            decision=decision, reason=reason, residual_threshold=self.config.runtime.cfx_residual_threshold,
+            boundary_model=self.boundary_model,
+        )
+        frame = review_records.load_review_records(ws.review_records_csv)
+        row = frame[(frame.source == source) & (frame.run_id == run_id)].iloc[-1].to_dict()
+        sample = {name: float(row[name]) for name in self.variable_names}
+        if record["decision"] == review_records.ACCEPTED:
+            record_run_outcome(ws.failure_records_csv, self.variable_names, sample, source=source, run_id=run_id,
+                               status="succeeded", reason=f"Accepted after review: {record['reason']}")
+            if source == "doe":
+                self._append_training_row_once({name: row[name] for name in self._columns()})
+        else:
+            record_run_outcome(ws.failure_records_csv, self.variable_names, sample, source=source, run_id=run_id,
+                               status="failed", failure_stage="review_rejected", confirmed=True,
+                               reason=f"review_rejected: {record['reason']}")
+        return TaskResult(status="succeeded", message=f"{source}/{run_id}: {record['decision']} after review.",
+                          metrics=record)
+
+    def _append_training_row_once(self, row: dict) -> None:
+        training_csv = self.config.workspace.training_csv
+        if training_csv.exists() and training_csv.stat().st_size:
+            require_current_performance_data(training_csv)
+            frame = pd.read_csv(training_csv)
+            if len(frame):
+                key = np.round(np.array([float(row[name]) for name in self.variable_names]), 10)
+                existing = np.round(frame[self.variable_names].to_numpy(float), 10)
+                if (existing == key).all(axis=1).any():
+                    return
+        self._append_training_row(row)
+
+    def reassess_unconverged_runs(self, progress_callback=None, cancel_event=None) -> TaskResult:
+        """Post-process historical budget-exhausted discards that the review policy now keeps.
+
+        Never runs the solver; every reassessed case becomes ``review`` (training
+        only), never a success.
+        """
+        reviewed, skipped, failed = [], 0, []
+        for source, prefix in (("doe", "Run_"), ("active_learning", "AL_")):
+            root = self._case_root(source)
+            if not root.is_dir():
+                continue
+            for working_dir in sorted(p for p in root.glob(prefix + "*") if p.is_dir()):
+                if _is_cancelled(cancel_event):
+                    return TaskResult(status="canceled", message="Reassessment canceled.",
+                                      metrics={"reviewed": reviewed, "skipped": skipped, "failed": failed})
+                marker = working_dir / "CFX_INVALID.json"
+                if not marker.exists() or "residual_unconverged" not in marker.read_text(encoding="utf-8", errors="replace"):
+                    continue
+                sample = self._sample_from_records(source, working_dir.name, working_dir)
+                if sample is None:
+                    failed.append(f"{source}/{working_dir.name}: design variables unavailable")
+                    continue
+                _emit(progress_callback, f"{source}/{working_dir.name}: checking the recorded discard against the review policy...")
+                ok, payload, message = reassess_unconverged_case(
+                    working_dir, working_dir.name, n_blades=int(round(float(sample["nBl"]))),
+                    cfx_bin_dir=str(self.config.solver.cfx_bin_dir), template_cse=str(self.config.solver.template_cse),
+                    residual_threshold=self.config.runtime.cfx_residual_threshold,
+                    review_policy=self.review_policy, cancel_event=cancel_event,
+                )
+                if message == "canceled":
+                    return TaskResult(status="canceled", message="Reassessment canceled.",
+                                      metrics={"reviewed": reviewed, "skipped": skipped, "failed": failed})
+                if (payload or {}).get("cfd_status") == "review":
+                    if self._record_review(sample, working_dir.name, working_dir, payload, message, source=source):
+                        reviewed.append(f"{source}/{working_dir.name}")
+                        _emit(progress_callback, f"{source}/{working_dir.name}: {message}")
+                elif "CFX-Post" in message or "结果文件" in message:
+                    failed.append(f"{source}/{working_dir.name}: {message}")
+                else:
+                    skipped += 1
+        return TaskResult(
+            status="succeeded",
+            message=f"Reassessment finished: {len(reviewed)} case(s) now await review; {skipped} stay discarded.",
+            metrics={"reviewed": reviewed, "skipped": skipped, "failed": failed},
+        )

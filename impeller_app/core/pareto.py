@@ -12,6 +12,7 @@ from ..config import AppConfig
 from ..legacy import export_module, pareto_module
 from ..models import TaskResult
 from ..runner import RunnerAPI
+import review_records
 from tip_clearance import case_options
 from tip_clearance.pipeline import TipSlipError, build_tip_slip_case
 
@@ -27,6 +28,20 @@ class ParetoService:
             self.pareto.configure_runtime(str(self.config.workspace.design_variables_json), **self.config.legacy_overrides())
         self.exporter = export_module()
 
+    def _with_accepted_reviews(self, df):
+        """Add results a person accepted after review; pending review results never enter a front."""
+        names = list(self.pareto.VAR_NAMES)
+        accepted = review_records.accepted_rows(self.config.workspace.review_records_csv, names)
+        if accepted.empty:
+            return df, 0
+        columns = list(df.columns)
+        known = {tuple(row) for row in df[names].to_numpy(float).round(10)}
+        fresh = accepted.loc[[tuple(row) not in known for row in accepted[names].to_numpy(float).round(10)], columns]
+        if fresh.empty:
+            return df, 0
+        merged = self.pareto.pd.concat([df, fresh], ignore_index=True)
+        return merged, int(len(fresh))
+
     def compute_pareto_front(self) -> TaskResult:
         cfg = self.config
         source_csv = (
@@ -34,7 +49,7 @@ class ParetoService:
             if is_current_performance_data(cfg.workspace.pool_checkpoint_csv)
             else cfg.workspace.training_csv
         )
-        df = self.pareto.load_dataset(str(source_csv))
+        df, accepted_reviews = self._with_accepted_reviews(self.pareto.load_dataset(str(source_csv)))
         geom_warn_clf = self.pareto.load_geometry_warning_classifier(
             str(cfg.workspace.geometry_feas_clf_pkl)
         )
@@ -54,6 +69,8 @@ class ParetoService:
             "engineering_sha256": digest(cfg.workspace.pareto_engineering_csv),
             "runtime": cfg.to_dict()["runtime"],
             "front_size": int(len(front)),
+            "accepted_review_rows_added": accepted_reviews,
+            "pending_review_rows_excluded": review_records.summary(cfg.workspace.review_records_csv)["pending"],
             "recommended_front_index": int(ranked.iloc[0]["front_index"]),
             "recommended_engineering_rank": int(ranked.iloc[0]["engineering_rank"]),
         }
@@ -80,7 +97,7 @@ class ParetoService:
             if is_current_performance_data(cfg.workspace.pool_checkpoint_csv)
             else cfg.workspace.training_csv
         )
-        df = self.pareto.load_dataset(str(source_csv))
+        df, _ = self._with_accepted_reviews(self.pareto.load_dataset(str(source_csv)))
         front = self.pareto.load_dataset(str(cfg.workspace.pareto_front_csv))
         if selection.get("front_index") is not None:
             ranked = self.pareto.pd.read_csv(cfg.workspace.pareto_engineering_csv)
