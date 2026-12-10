@@ -18,6 +18,15 @@ from scipy.stats import qmc
 from ..config import AppConfig
 from ..models import TaskResult, TaskUpdate
 from cfx_runner import is_current_cfx_result, run_cfx_pipeline
+from tip_clearance import (
+    BOUNDARY_MODEL as TIP_SLIP_MODEL,
+    DEFAULT_BOUNDARY_MODEL,
+    TipSlipOptions,
+    case_options,
+    turbogrid_template_for_case,
+)
+from tip_clearance.pipeline import TipSlipError, cfx_tool, find_split_python
+from tip_clearance.tst import TstError, read_tip_layers_file, validate_tip_layers
 from design_variables import (
     ensure_training_csv,
     geometry_variable_names,
@@ -96,6 +105,58 @@ class RunnerAPI:
         )
         self.min_discard_flow_g_s = float(self.config.runtime.default_discard_flow_g_s)
         self.boundary_flow_g_s = float(self.config.runtime.default_boundary_flow_g_s)
+        self.tip_slip = self.config.tip_slip_options()
+        self.boundary_model = (
+            TIP_SLIP_MODEL if TipSlipOptions.from_value(self.tip_slip) is not None else DEFAULT_BOUNDARY_MODEL
+        )
+
+    def _is_current_result(self, result_txt: Path) -> bool:
+        return is_current_cfx_result(
+            result_txt, self.config.runtime.cfx_residual_threshold, boundary_model=self.boundary_model
+        )
+
+    def validate_tip_slip(self) -> tuple[dict, dict]:
+        """Return (checked, problems) for the tip-slip correction (empty when disabled)."""
+        options = TipSlipOptions.from_value(self.tip_slip)
+        if options is None:
+            return {}, {}
+        checked: dict = {}
+        problems: dict = {}
+        if options.validate():
+            problems["tip_slip_settings"] = "; ".join(options.validate())
+        template = options.template_path()
+        checked["tip_slip_ccl_template"] = str(template)
+        if not template.is_file():
+            problems["tip_slip_ccl_template"] = str(template)
+        if options.shroud_twall_profile_csv:
+            checked["tip_slip_profile_csv"] = options.shroud_twall_profile_csv
+            if not Path(options.shroud_twall_profile_csv).is_file():
+                problems["tip_slip_profile_csv"] = options.shroud_twall_profile_csv
+        for tool in ("cfx5gtmconv", "cfx5export", "cfx5cmds"):
+            path = Path(cfx_tool(self.config.solver.cfx_bin_dir, tool))
+            checked[f"tip_slip_{tool}"] = str(path)
+            if not path.exists():
+                problems[f"tip_slip_{tool}"] = str(path)
+        try:
+            checked["tip_slip_split_python"] = find_split_python(options.split_python, self.config.solver.cfx_bin_dir)
+        except TipSlipError as exc:
+            problems["tip_slip_split_python"] = str(exc)
+        tst = self.config.solver.turbogrid_template
+        try:
+            info = read_tip_layers_file(tst)
+            checked["tip_slip_template_layers"] = info.layers
+            if options.layer_override() is not None:
+                validate_tip_layers(options.layer_override(), info)
+        except (OSError, TstError) as exc:
+            if options.layer_override() is not None:
+                problems["tip_slip_turbogrid_layers"] = str(exc)
+            else:
+                checked["tip_slip_template_layers"] = f"unreadable ({exc})"
+        return checked, problems
+
+    def _case_tip_slip(self, sample: dict | None):
+        tip_clearance = None if sample is None else sample.get("TipClear")
+        return case_options(self.tip_slip, tip_clearance_m=tip_clearance)
 
     def _record_doe_outcome(
         self,
@@ -155,6 +216,8 @@ class RunnerAPI:
             checks[f"cfx_exe_{idx}"] = exe
 
         missing = {name: str(path) for name, path in checks.items() if not Path(path).exists()}
+        tip_checked, tip_problems = self.validate_tip_slip()
+        missing.update(tip_problems)
         if missing:
             return TaskResult(status="failed", message="Environment validation failed.", metrics={"missing": missing})
 
@@ -174,6 +237,7 @@ class RunnerAPI:
             )
 
         checked = {k: str(v) for k, v in checks.items()}
+        checked.update({k: str(v) for k, v in tip_checked.items()})
         checked["training_csv"] = str(training_csv)
         checked["design_variables_json"] = str(cfg.workspace.design_variables_json)
         return TaskResult(
@@ -361,7 +425,7 @@ class RunnerAPI:
                 and previous_outcome["failure_stage"] in terminal_failure_stages
             )
             result_txt = run_dir / "CFX_Results.txt"
-            if is_current_cfx_result(result_txt, self.config.runtime.cfx_residual_threshold):
+            if self._is_current_result(result_txt):
                 try:
                     row = self._read_result_file(result_txt, sample)
                     if row is not None:
@@ -400,6 +464,7 @@ class RunnerAPI:
                     float(sample["P_out"]),
                     int(round(float(sample["nBl"]))),
                     cancel_event=cancel_event,
+                    sample=sample,
                 )
                 if cfx_result.status == "canceled":
                     break
@@ -480,7 +545,7 @@ class RunnerAPI:
             "-BaseCft",
             str(self.config.solver.base_cft),
             "-TurboGridTemplate",
-            str(self.config.solver.turbogrid_template),
+            str(turbogrid_template_for_case(self.config.solver.turbogrid_template, working_dir, self.tip_slip)),
         ]
         for name in self.variable_names:
             if name == "P_out":
@@ -490,7 +555,8 @@ class RunnerAPI:
         cmd.extend(["-mFlow", str(self.config.runtime.mass_flow), "-N_rpm", str(self.config.runtime.rpm), "-alpha0", str(self.config.runtime.alpha0)])
         return cmd
 
-    def run_cfx_case(self, working_dir: Path, run_id: str, p_out: float, n_blades: int, cancel_event=None) -> TaskResult:
+    def run_cfx_case(self, working_dir: Path, run_id: str, p_out: float, n_blades: int, cancel_event=None,
+                     sample: dict | None = None) -> TaskResult:
         success, payload, message = run_cfx_pipeline(
             str(working_dir),
             run_id,
@@ -504,6 +570,7 @@ class RunnerAPI:
             max_extra_iterations=self.config.runtime.cfx_max_extra_iterations,
             restart_chunk=self.config.runtime.cfx_restart_chunk,
             cancel_event=cancel_event,
+            tip_slip=self._case_tip_slip(sample),
         )
         status = "succeeded" if success else ("canceled" if message == "canceled" else "failed")
         return TaskResult(status=status, message=message, metrics=payload or {}, artifacts={"working_dir": str(working_dir)})
@@ -568,8 +635,16 @@ class RunnerAPI:
 
     def run_geometry_generation(self, working_dir: Path, sample: dict, run_id: str | None = None, progress_callback=None, cancel_event=None) -> TaskResult:
         working_dir.mkdir(parents=True, exist_ok=True)
-        cmd = self.build_geometry_command(working_dir, sample)
         prefix = f"{run_id}: " if run_id else ""
+        try:
+            cmd = self.build_geometry_command(working_dir, sample)
+        except (OSError, TstError) as exc:
+            return TaskResult(
+                status="failed",
+                message=f"{prefix}TurboGrid tip-layer override failed (infrastructure): {exc}",
+                metrics={"stdout": "", "stderr": str(exc)},
+                artifacts={"working_dir": str(working_dir)},
+            )
         stdout, stderr, returncode = self._run_streamed_command(cmd, working_dir, progress_callback=progress_callback, cancel_event=cancel_event)
         if returncode == -999:
             return TaskResult(
@@ -608,7 +683,7 @@ class RunnerAPI:
         if _is_cancelled(cancel_event):
             return TaskResult(status="canceled", message=f"{run_id}: canceled before start.", artifacts={"working_dir": str(working_dir)})
         result_txt = working_dir / "CFX_Results.txt"
-        if not force and is_current_cfx_result(result_txt, self.config.runtime.cfx_residual_threshold):
+        if not force and self._is_current_result(result_txt):
             row = self._read_result_file(result_txt, sample)
             if row is None:
                 self._record_doe_outcome(
@@ -651,7 +726,8 @@ class RunnerAPI:
         if _is_cancelled(cancel_event):
             return TaskResult(status="canceled", message=f"{run_id}: canceled before CFX.", artifacts={"working_dir": str(working_dir)})
         _emit(progress_callback, f"{run_id}: geometry done, launching CFX...")
-        cfx_result = self.run_cfx_case(working_dir, run_id, float(sample["P_out"]), int(round(float(sample["nBl"]))), cancel_event=cancel_event)
+        cfx_result = self.run_cfx_case(working_dir, run_id, float(sample["P_out"]), int(round(float(sample["nBl"]))),
+                                       cancel_event=cancel_event, sample=sample)
         if cfx_result.status != "succeeded":
             if cfx_result.status == "failed":
                 failure_stage = classify_cfx_failure_stage(cfx_result.message)

@@ -33,6 +33,8 @@ def build_stylesheet() -> str:
     QLabel#subtitle, QLabel#sidebarFooter {{ color: {p['muted']}; font-size: 12px; }}
     QLabel#pageIntro {{ color: {p['muted']}; font-size: 14px; padding: 4px 0; }}
     QLabel#sectionTitle {{ font-weight: 700; color: {p['muted']}; }}
+    QLabel#fieldHint {{ color: {p['muted']}; font-size: 12px; font-weight: 400; }}
+    QLabel#fieldHint[state="error"] {{ color: {p['warning']}; }}
     QListWidget#workflowNavigation {{ background: transparent; border: none; outline: none; }}
     QListWidget#workflowNavigation::item {{ color: {p['muted']}; padding-left: 16px; border-radius: 6px; border-left: 3px solid transparent; }}
     QListWidget#workflowNavigation::item:hover {{ background: {p['raised']}; }}

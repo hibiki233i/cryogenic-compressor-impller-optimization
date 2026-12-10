@@ -44,5 +44,18 @@
     "doe_target_samples": 300,
     "active_learning_additional_iters": 1,
     "pareto_geom_safe_threshold": 0.45
+  },
+  "tip_slip": {
+    "enabled": false,
+    "ccl_template": "",
+    "tip_layers_mode": "template",
+    "tip_layers": 10,
+    "htip_source": "design",
+    "htip_mm": 0.7,
+    "sigma_v": 0.8,
+    "sigma_t": 0.8,
+    "shroud_twall_profile_csv": "",
+    "split_python": "",
+    "verify_split": true
   }
 }
