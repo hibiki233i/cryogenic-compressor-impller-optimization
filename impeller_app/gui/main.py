@@ -9,7 +9,8 @@ from pathlib import Path
 os.environ.setdefault("QT_LOGGING_RULES", "qt.text.font.db=false")
 
 from design_variables import load_variable_specs, save_variable_specs
-from ..config import AppConfig, RuntimeSettings, SolverPaths, WorkspacePaths
+from ..config import AppConfig, RuntimeSettings, SolverPaths, TipSlipSettings, WorkspacePaths
+from tip_clearance.tst import MAX_LAYERS, MIN_LAYERS, TstError, read_tip_layers_file
 from ..core import ActiveLearningService, ParetoService, SobolService
 from ..models import TaskResult, TaskUpdate
 from ..runner import RunnerAPI
@@ -108,6 +109,28 @@ TEXTS = {
         "base_cft": "Base .cft",
         "batch_template": "CFturbo Batch Template",
         "turbogrid_template": "TurboGrid State Template",
+        "tip_slip_group": "Tip-clearance slip / temperature-jump correction",
+        "tip_slip_enabled": "Apply tip-clearance correction (Shroud_TipBand + slip / jump walls)",
+        "tip_slip_hint": "Each TurboGrid mesh is split into SHROUD_Passage and Shroud_TipBand; the blade tip and the opposite shroud band get Beskok–Karniadakis velocity slip, thermal creep and temperature jump. The main shroud stays a counter-rotating no-slip rough wall.",
+        "tip_slip_ccl_template": "Slip CCL template (.ccl / .def)",
+        "tip_slip_ccl_placeholder": "Empty = bundled template verified on CFX 25.1",
+        "tip_layers_mode": "Tip-gap layers (TurboGrid)",
+        "tip_layers_mode_template": "Use the TurboGrid template value",
+        "tip_layers_mode_manual": "Set manually",
+        "tip_layers": "Manual layer count",
+        "tip_layers_template_value": "Template: {layers} layers · {option}",
+        "tip_layers_template_error": "Cannot read the template layer count: {error}",
+        "htip_source": "Gap height hTip",
+        "htip_source_design": "Design variable TipClear (recommended)",
+        "htip_source_mesh": "Measured mesh column height (mean)",
+        "htip_source_manual": "Manual value",
+        "htip_mm": "Manual hTip (mm)",
+        "sigma_v": "Momentum accommodation σv",
+        "sigma_t": "Thermal accommodation σT",
+        "tip_slip_profile_csv": "Shroud wall temperature profile (CSV)",
+        "tip_slip_profile_placeholder": "Empty = keep the template's profile file",
+        "tip_slip_split_python": "Python with h5py (mesh split)",
+        "tip_slip_python_placeholder": "Empty = auto-detect the ANSYS bundled Python",
         "training_csv": "Training CSV",
         "cfx_cores": "CFX Cores",
         "validate_environment": "Validate Environment",
@@ -221,6 +244,28 @@ TEXTS = {
         "base_cft": "基础 .cft",
         "batch_template": "CFturbo 批处理模板",
         "turbogrid_template": "TurboGrid 状态模板",
+        "tip_slip_group": "叶顶间隙滑移 / 温度跳跃修正",
+        "tip_slip_enabled": "套用叶顶间隙修正（拆分 Shroud_TipBand + 滑移 / 温度跳跃壁面）",
+        "tip_slip_hint": "每个 TurboGrid 网格自动拆分为 SHROUD_Passage 与 Shroud_TipBand；叶顶与对侧机匣带施加 Beskok–Karniadakis 速度滑移、热蠕变与温度跳跃，主流道机匣保持反转无滑移粗糙壁。",
+        "tip_slip_ccl_template": "滑移 CCL 模板 (.ccl / .def)",
+        "tip_slip_ccl_placeholder": "留空 = 使用已在 CFX 25.1 验证的内置模板",
+        "tip_layers_mode": "叶顶间隙层数 (TurboGrid)",
+        "tip_layers_mode_template": "沿用 TurboGrid 模板值",
+        "tip_layers_mode_manual": "手动设置",
+        "tip_layers": "手动层数",
+        "tip_layers_template_value": "模板值：{layers} 层 · {option}",
+        "tip_layers_template_error": "无法读取模板层数：{error}",
+        "htip_source": "间隙高度 hTip",
+        "htip_source_design": "设计变量 TipClear（推荐）",
+        "htip_source_mesh": "网格实测柱高均值",
+        "htip_source_manual": "手动指定",
+        "htip_mm": "手动 hTip (mm)",
+        "sigma_v": "动量调节系数 σv",
+        "sigma_t": "热调节系数 σT",
+        "tip_slip_profile_csv": "Shroud 壁温 Profile (CSV)",
+        "tip_slip_profile_placeholder": "留空 = 沿用模板中的 Profile 文件",
+        "tip_slip_split_python": "拆分用 Python（需 h5py）",
+        "tip_slip_python_placeholder": "留空 = 自动探测 ANSYS 自带 Python",
         "training_csv": "训练数据 CSV",
         "cfx_cores": "CFX 核心数",
         "validate_environment": "校验环境",
@@ -675,12 +720,123 @@ class MainWindow(QMainWindow):
         self._add_form_row(solver_form, "turbogrid_template", self.turbogrid_template)
         wrapper.addWidget(self.environment_group)
         wrapper.addWidget(self.solver_group)
+        self._build_tip_slip_group(wrapper)
 
         self.validate_button = QPushButton()
         self.validate_button.clicked.connect(self._validate_environment)
         wrapper.addWidget(self.validate_button, alignment=Qt.AlignmentFlag.AlignLeft)
         wrapper.addStretch(1)
         self._add_page(page, "tab_environment")
+
+    def _build_tip_slip_group(self, wrapper: QVBoxLayout):
+        tip = self.config.tip_slip
+        self.tip_slip_group = QGroupBox()
+        group_layout = QVBoxLayout(self.tip_slip_group)
+        group_layout.setSpacing(10)
+        self.tip_slip_enabled = QCheckBox()
+        self.tip_slip_enabled.setChecked(bool(tip.enabled))
+        group_layout.addWidget(self.tip_slip_enabled)
+        self.tip_slip_hint = QLabel()
+        self.tip_slip_hint.setObjectName("fieldHint")
+        self.tip_slip_hint.setWordWrap(True)
+        group_layout.addWidget(self.tip_slip_hint)
+
+        self.tip_slip_details = QWidget()
+        self.tip_slip_form = QFormLayout(self.tip_slip_details)
+        self.tip_slip_form.setContentsMargins(0, 6, 0, 0)
+        self.tip_slip_ccl_template = self._register_field(PathField(str(tip.ccl_template or "")))
+        self.tip_layers_mode = QComboBox()
+        self.tip_layers_mode.addItem("", "template")
+        self.tip_layers_mode.addItem("", "manual")
+        self.tip_layers_mode.setCurrentIndex(max(0, self.tip_layers_mode.findData(tip.tip_layers_mode)))
+        self.tip_layers_template_label = QLabel()
+        self.tip_layers_template_label.setObjectName("fieldHint")
+        self.tip_layers_template_label.setWordWrap(True)
+        layers_mode_row = QWidget()
+        layers_mode_layout = QVBoxLayout(layers_mode_row)
+        layers_mode_layout.setContentsMargins(0, 0, 0, 0)
+        layers_mode_layout.setSpacing(4)
+        layers_mode_layout.addWidget(self.tip_layers_mode)
+        layers_mode_layout.addWidget(self.tip_layers_template_label)
+        self.tip_layers = QSpinBox()
+        self.tip_layers.setRange(MIN_LAYERS, MAX_LAYERS)
+        self.tip_layers.setValue(min(MAX_LAYERS, max(MIN_LAYERS, int(tip.tip_layers))))
+        self.htip_source = QComboBox()
+        for source in ("design", "mesh", "manual"):
+            self.htip_source.addItem("", source)
+        self.htip_source.setCurrentIndex(max(0, self.htip_source.findData(tip.htip_source)))
+        self.htip_mm = self._double_spin(float(tip.htip_mm), 4, 0.001, 50.0, 0.01)
+        self.sigma_v = self._double_spin(float(tip.sigma_v), 3, 0.001, 1.0, 0.05)
+        self.sigma_t = self._double_spin(float(tip.sigma_t), 3, 0.001, 1.0, 0.05)
+        self.tip_slip_profile_csv = self._register_field(PathField(str(tip.shroud_twall_profile_csv or "")))
+        self.tip_slip_split_python = self._register_field(PathField(str(tip.split_python or "")))
+        self._add_form_row(self.tip_slip_form, "tip_slip_ccl_template", self.tip_slip_ccl_template)
+        self._add_form_row(self.tip_slip_form, "tip_layers_mode", layers_mode_row)
+        self._add_form_row(self.tip_slip_form, "tip_layers", self.tip_layers)
+        self._add_form_row(self.tip_slip_form, "htip_source", self.htip_source)
+        self._add_form_row(self.tip_slip_form, "htip_mm", self.htip_mm)
+        self._add_form_row(self.tip_slip_form, "sigma_v", self.sigma_v)
+        self._add_form_row(self.tip_slip_form, "sigma_t", self.sigma_t)
+        self._add_form_row(self.tip_slip_form, "tip_slip_profile_csv", self.tip_slip_profile_csv)
+        self._add_form_row(self.tip_slip_form, "tip_slip_split_python", self.tip_slip_split_python)
+        group_layout.addWidget(self.tip_slip_details)
+        wrapper.addWidget(self.tip_slip_group)
+
+        self.tip_slip_enabled.toggled.connect(self._update_tip_slip_visibility)
+        self.tip_layers_mode.currentIndexChanged.connect(self._update_tip_slip_visibility)
+        self.htip_source.currentIndexChanged.connect(self._update_tip_slip_visibility)
+        self.turbogrid_template.edit.textChanged.connect(self._refresh_tip_layer_hint)
+        self.project_root.edit.textChanged.connect(self._refresh_tip_layer_hint)
+        self._update_tip_slip_visibility()
+
+    def _update_tip_slip_visibility(self, *_):
+        enabled = self.tip_slip_enabled.isChecked()
+        self.tip_slip_hint.setVisible(enabled)
+        self.tip_slip_details.setVisible(enabled)
+        self.tip_slip_form.setRowVisible(self.tip_layers, self.tip_layers_mode.currentData() == "manual")
+        self.tip_slip_form.setRowVisible(self.htip_mm, self.htip_source.currentData() == "manual")
+        self._refresh_tip_layer_hint()
+
+    def _template_tip_layers(self):
+        """(TipLayerInfo | None, error text | None) for the configured TurboGrid template."""
+        raw = self.turbogrid_template.text()
+        if not raw:
+            return None, "—"
+        path = Path(raw)
+        if not path.is_absolute():
+            path = Path(self.project_root.text() or ".") / path
+        try:
+            return read_tip_layers_file(path), None
+        except (OSError, TstError) as exc:
+            return None, str(exc)
+
+    def _refresh_tip_layer_hint(self, *_):
+        info, error = self._template_tip_layers()
+        if info is not None:
+            text = self.tr("tip_layers_template_value").format(layers=info.layers, option=info.distribution or "?")
+            state = ""
+        else:
+            text = self.tr("tip_layers_template_error").format(error=error)
+            state = "error"
+        self.tip_layers_template_label.setText(text)
+        self.tip_layers_template_label.setProperty("state", state)
+        self.tip_layers_template_label.style().unpolish(self.tip_layers_template_label)
+        self.tip_layers_template_label.style().polish(self.tip_layers_template_label)
+
+    def _current_tip_slip_settings(self) -> TipSlipSettings:
+        return TipSlipSettings(
+            enabled=self.tip_slip_enabled.isChecked(),
+            ccl_template=self.tip_slip_ccl_template.text(),
+            tip_layers_mode=self.tip_layers_mode.currentData() or "template",
+            tip_layers=self.tip_layers.value(),
+            htip_source=self.htip_source.currentData() or "design",
+            htip_mm=self.htip_mm.value(),
+            sigma_v=self.sigma_v.value(),
+            sigma_t=self.sigma_t.value(),
+            shroud_twall_profile_csv=self.tip_slip_profile_csv.text(),
+            split_python=self.tip_slip_split_python.text(),
+            verify_split=bool(self.config.tip_slip.verify_split),
+        )
 
     def _build_doe_tab(self):
         page = QWidget()
@@ -935,6 +1091,17 @@ class MainWindow(QMainWindow):
 
         self.environment_group.setTitle(self.tr("environment_group"))
         self.solver_group.setTitle(self.tr("solver_group"))
+        self.tip_slip_group.setTitle(self.tr("tip_slip_group"))
+        self.tip_slip_enabled.setText(self.tr("tip_slip_enabled"))
+        self.tip_slip_hint.setText(self.tr("tip_slip_hint"))
+        self.tip_layers_mode.setItemText(0, self.tr("tip_layers_mode_template"))
+        self.tip_layers_mode.setItemText(1, self.tr("tip_layers_mode_manual"))
+        for index, source in enumerate(("design", "mesh", "manual")):
+            self.htip_source.setItemText(index, self.tr(f"htip_source_{source}"))
+        self.tip_slip_ccl_template.edit.setPlaceholderText(self.tr("tip_slip_ccl_placeholder"))
+        self.tip_slip_profile_csv.edit.setPlaceholderText(self.tr("tip_slip_profile_placeholder"))
+        self.tip_slip_split_python.edit.setPlaceholderText(self.tr("tip_slip_python_placeholder"))
+        self._refresh_tip_layer_hint()
         self.doe_group.setTitle(self.tr("doe_group"))
         self.engineering_defaults_group.setTitle(self.tr("engineering_defaults_group"))
         self.variable_ranges_group.setTitle(self.tr("variable_ranges_group"))
@@ -1079,7 +1246,8 @@ class MainWindow(QMainWindow):
         )
         if runtime.default_discard_flow_g_s > runtime.default_boundary_flow_g_s:
             raise ValueError("default_discard_flow_g_s must not exceed default_boundary_flow_g_s")
-        return AppConfig(solver=solver, workspace=workspace, runtime=runtime)
+        return AppConfig(solver=solver, workspace=workspace, runtime=runtime,
+                         tip_slip=self._current_tip_slip_settings())
 
     def _persist_current_config(self) -> AppConfig:
         self.config = self._current_config()

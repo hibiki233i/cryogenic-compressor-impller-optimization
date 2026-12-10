@@ -29,6 +29,7 @@ from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.optimize import minimize
 from pymoo.indicators.hv import HV
 from cfx_runner import run_cfx_pipeline
+from tip_clearance import case_options, turbogrid_template_for_case
 from impeller_app.core.artifacts import data_digest, stage_info, write_model_manifest
 from cfx_convergence import digest, atomic_json
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -248,6 +249,9 @@ CFX_CORES = 8
 CFX_BIN_DIR = None
 CFX_TEMPLATE = None
 CFX_POST_TEMPLATE = None
+# Tip-clearance slip/temperature-jump correction; the GUI always passes a dict
+# ({"enabled": False} when off) through configure_runtime(TIP_SLIP_SETTINGS=...).
+TIP_SLIP_SETTINGS = None
 GEOMETRY_SUMMARY_PATH = _env_or_default("IMPELLER_GEOMETRY_SUMMARY_PATH", "geometry_summary.json")
 ENABLE_INTERACTIVE_PLOT = _env_or_default("IMPELLER_ENABLE_PLOT", "0").lower() in {"1", "true", "yes"}
 
@@ -1929,12 +1933,21 @@ def run_single_cfd(x_cand: np.ndarray, run_id: str, cancel_event=None):
     x_cand = snap_discrete_vars(x_cand)[0]
     param_dict = dict(zip(VAR_NAMES, x_cand))
 
+    try:
+        turbogrid_template = str(
+            turbogrid_template_for_case(TURBOGRID_TEMPLATE, current_work_dir, TIP_SLIP_SETTINGS)
+        )
+    except (OSError, ValueError) as exc:
+        reason = f"TurboGrid tip-layer override failed (infrastructure): {exc}"
+        print(f"     [{run_id}] {reason}")
+        return False, None, None, {"stage": "infrastructure", "reason": reason}
+
     cmd = [
         r"C:\Program Files\PowerShell\7\pwsh.exe",
         "-ExecutionPolicy", "Bypass",
         "-File", PS_SCRIPT_PATH,
         "-WorkingDir", current_work_dir,
-        "-TurboGridTemplate", TURBOGRID_TEMPLATE,
+        "-TurboGridTemplate", turbogrid_template,
     ]
 
     for name in VAR_NAMES:
@@ -1990,6 +2003,7 @@ def run_single_cfd(x_cand: np.ndarray, run_id: str, cancel_event=None):
             residual_threshold=CFX_RESIDUAL_THRESHOLD, max_extra_iterations=CFX_MAX_EXTRA_ITERATIONS,
             restart_chunk=CFX_RESTART_CHUNK,
             cancel_event=cancel_event,
+            tip_slip=case_options(TIP_SLIP_SETTINGS, tip_clearance_m=param_dict.get("TipClear")),
         )
 
         if not success_cfx:

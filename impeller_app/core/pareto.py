@@ -12,6 +12,10 @@ from ..config import AppConfig
 from ..legacy import export_module, pareto_module
 from ..models import TaskResult
 from ..runner import RunnerAPI
+from tip_clearance import case_options
+from tip_clearance.pipeline import TipSlipError, build_tip_slip_case
+
+TIP_SLIP_DEF_NAME = "Impeller_TipSlip.def"
 
 
 class ParetoService:
@@ -168,7 +172,30 @@ class ParetoService:
                 "P_out": float(cfg.runtime.optimization_outlet_static_pressure_pa)
             }
             geometry_result = runner.run_geometry_generation(case_dir, sample, run_id=case_dir.name)
-            if geometry_result.status == "succeeded":
+            tip_options = case_options(cfg.tip_slip_options(), tip_clearance_m=sample.get("TipClear"))
+            if geometry_result.status == "succeeded" and tip_options is not None:
+                summary["mesh_generated"] = True
+                if progress_callback:
+                    progress_callback(f"{case_dir.name}: building tip-slip case (Shroud_TipBand)...")
+                try:
+                    report = build_tip_slip_case(
+                        case_dir, case_dir / "Impeller_Mesh.gtm", case_dir / TIP_SLIP_DEF_NAME, tip_options,
+                        float(cfg.runtime.optimization_outlet_static_pressure_pa), cfg.solver.cfx_bin_dir,
+                        log=progress_callback or print,
+                    )
+                except (TipSlipError, OSError, ValueError) as exc:
+                    summary["tip_slip_error"] = str(exc)
+                    failed.append(summary)
+                else:
+                    summary["tip_slip"] = {
+                        "def": TIP_SLIP_DEF_NAME,
+                        "htip_mm": report["htip"]["value_mm"],
+                        "htip_source": report["htip"]["source"],
+                        "tip_layers": report["layers"]["measured_max"],
+                        "n_shroud_tipband": report["split"]["n_shroud_tipband"],
+                    }
+                    exported.append(summary)
+            elif geometry_result.status == "succeeded":
                 summary["mesh_generated"] = True
                 exported.append(summary)
             else:

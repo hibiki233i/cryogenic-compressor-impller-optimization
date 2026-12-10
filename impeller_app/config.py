@@ -124,10 +124,62 @@ class RuntimeSettings:
 
 
 @dataclass
+class TipSlipSettings:
+    """Tip-clearance slip / temperature-jump correction (off by default).
+
+    Optional paths are plain strings: "" means "use the default" (bundled CCL
+    template, the template's own wall-temperature profile, auto-detected Python).
+    """
+
+    enabled: bool = False
+    ccl_template: str = ""
+    tip_layers_mode: str = "template"
+    tip_layers: int = 10
+    htip_source: str = "design"
+    htip_mm: float = 0.7
+    sigma_v: float = 0.8
+    sigma_t: float = 0.8
+    shroud_twall_profile_csv: str = ""
+    split_python: str = ""
+    verify_split: bool = True
+
+    def resolved(self, root: Path) -> "TipSlipSettings":
+        def path_or_empty(value: str) -> str:
+            text = str(value or "").strip()
+            return str(_resolve(root, Path(text))) if text else ""
+
+        return TipSlipSettings(
+            enabled=bool(self.enabled),
+            ccl_template=path_or_empty(self.ccl_template),
+            tip_layers_mode=self.tip_layers_mode,
+            tip_layers=int(self.tip_layers),
+            htip_source=self.htip_source,
+            htip_mm=float(self.htip_mm),
+            sigma_v=float(self.sigma_v),
+            sigma_t=float(self.sigma_t),
+            shroud_twall_profile_csv=path_or_empty(self.shroud_twall_profile_csv),
+            split_python=path_or_empty(self.split_python),
+            verify_split=bool(self.verify_split),
+        )
+
+
+@dataclass
 class AppConfig:
     solver: SolverPaths = field(default_factory=SolverPaths)
     workspace: WorkspacePaths = field(default_factory=WorkspacePaths)
     runtime: RuntimeSettings = field(default_factory=RuntimeSettings)
+    tip_slip: TipSlipSettings = field(default_factory=TipSlipSettings)
+
+    def tip_slip_options(self) -> dict:
+        """JSON-friendly runtime options for cfx_runner / the legacy AL module.
+
+        Always a dict (``{"enabled": False, ...}`` when off) so a cached legacy
+        module never keeps a stale enabled setting.
+        """
+        cfg = self.resolved()
+        payload = _dataclass_to_dict(cfg.tip_slip)
+        payload["rpm"] = float(cfg.runtime.rpm)
+        return payload
 
     def resolved(self) -> "AppConfig":
         return AppConfig(
@@ -145,6 +197,7 @@ class AppConfig:
             ),
             workspace=self.workspace.resolve_all(),
             runtime=self.runtime,
+            tip_slip=self.tip_slip.resolved(self.workspace.project_root),
         )
 
     def legacy_overrides(self) -> dict:
@@ -195,6 +248,7 @@ class AppConfig:
                 11: float(runtime.default_min_rake_te_s_nbl_11),
                 12: float(runtime.default_min_rake_te_s_nbl_12),
             },
+            "TIP_SLIP_SETTINGS": self.tip_slip_options(),
         }
 
     def to_dict(self) -> dict:
@@ -202,6 +256,7 @@ class AppConfig:
             "solver": _dataclass_to_dict(self.solver),
             "workspace": _dataclass_to_dict(self.workspace),
             "runtime": _dataclass_to_dict(self.runtime),
+            "tip_slip": _dataclass_to_dict(self.tip_slip),
         }
 
     def save(self, path: str | Path | None = None) -> Path:
@@ -225,6 +280,7 @@ class AppConfig:
             solver=_merge_dataclass(SolverPaths, payload.get("solver", {})),
             workspace=_merge_dataclass(WorkspacePaths, payload.get("workspace", {})),
             runtime=_merge_dataclass(RuntimeSettings, payload.get("runtime", {})),
+            tip_slip=_merge_dataclass(TipSlipSettings, payload.get("tip_slip", {})),
         )
 
 

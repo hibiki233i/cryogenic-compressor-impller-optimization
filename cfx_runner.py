@@ -10,6 +10,10 @@ import psutil
 import uuid
 from pathlib import Path
 from cfx_convergence import (inspect_out, latest_pair, restart_ccl, atomic_json, digest, reject_result, legacy_restart_budget)
+from tip_clearance import BOUNDARY_MODEL as TIP_SLIP_MODEL, DEFAULT_BOUNDARY_MODEL, TipSlipOptions
+from tip_clearance.pipeline import (REPORT_NAME as TIP_SLIP_REPORT_NAME, SPLIT_GTM_NAME, TipSlipCancelled,
+                                    TipSlipError, build_tip_slip_case, load_report as load_tip_slip_report,
+                                    tip_slip_report_path)
 
 from dataclasses import dataclass
 
@@ -177,8 +181,12 @@ def _result_metadata_path(result_txt):
     return os.path.join(os.path.dirname(os.path.abspath(result_txt)), RESULT_METADATA_FILENAME)
 
 
-def is_current_cfx_result(result_txt, residual_threshold=1e-4):
-    """Accept current pressure definition only with final converged OUT/RES evidence."""
+def is_current_cfx_result(result_txt, residual_threshold=1e-4, boundary_model=None):
+    """Accept current pressure definition only with final converged OUT/RES evidence.
+
+    ``boundary_model`` ("default" / "tip_slip") additionally rejects results that
+    were solved with the other wall model; None keeps the historical check.
+    """
     if not os.path.exists(result_txt):
         return False
     metadata_path = _result_metadata_path(result_txt)
@@ -203,6 +211,8 @@ def is_current_cfx_result(result_txt, residual_threshold=1e-4):
                   or proof.get("res_size") != res.stat().st_size
                   or proof.get("res_mtime_ns") != res.stat().st_mtime_ns):
         return False
+    if boundary_model is not None and metadata.get("boundary_model", DEFAULT_BOUNDARY_MODEL) != boundary_model:
+        return False
     return (
         int(metadata.get("schema_version", 0)) == RESULT_SCHEMA_VERSION
         and metadata.get("total_pressure_frame") == "stationary"
@@ -210,7 +220,7 @@ def is_current_cfx_result(result_txt, residual_threshold=1e-4):
     )
 
 
-def _write_result_metadata(result_txt, convergence=None):
+def _write_result_metadata(result_txt, convergence=None, tip_slip_report=None):
     metadata = {
         "schema_version": RESULT_SCHEMA_VERSION,
         "total_pressure_frame": "stationary",
@@ -219,6 +229,17 @@ def _write_result_metadata(result_txt, convergence=None):
     }
     if convergence is not None:
         metadata["convergence"] = convergence
+    if tip_slip_report is not None:
+        metadata["boundary_model"] = TIP_SLIP_MODEL
+        metadata["tip_slip"] = {
+            "htip_mm": tip_slip_report.get("htip", {}).get("value_mm"),
+            "htip_source": tip_slip_report.get("htip", {}).get("source"),
+            "tip_layers": tip_slip_report.get("layers", {}).get("measured_max"),
+            "sigma_v": tip_slip_report.get("accommodation", {}).get("sigma_v"),
+            "sigma_t": tip_slip_report.get("accommodation", {}).get("sigma_t"),
+            "rpm": tip_slip_report.get("operating_point", {}).get("rpm"),
+            "report": TIP_SLIP_REPORT_NAME,
+        }
     with open(_result_metadata_path(result_txt), "w", encoding="utf-8") as f:
         json.dump(metadata, f, ensure_ascii=False, indent=2)
 
@@ -479,11 +500,18 @@ def run_cfx_pipeline(
     residual_threshold=1e-4,
     max_extra_iterations=1500,
     restart_chunk=500,
+    tip_slip=None,
 ):
     """
     完整的 CFX 自动化流水线：网格替换 -> 求解 -> 结果提取
     引入断点续算与动态 _00X.res 识别
+
+    tip_slip: None/禁用 时沿用模板 .cfx + CFX-Pre 的原有流程；启用时（dict 或
+    TipSlipOptions）先从 .gtm 拆分 Shroud_TipBand，再按滑移/温度跳跃模板 CCL
+    直接用 cfx5gtmconv 生成并回读校验 .def。
     """
+    tip_options = TipSlipOptions.from_value(tip_slip)
+    boundary_model = TIP_SLIP_MODEL if tip_options is not None else DEFAULT_BOUNDARY_MODEL
     cfx_bin_dir = cfx_bin_dir or _env_or_default("IMPELLER_CFX_BIN_DIR", r"D:\ANSYS Inc\v251\CFX\bin")
     cfx5pre_exe   = os.path.join(cfx_bin_dir, "cfx5pre.exe")
     cfx5solve_exe = os.path.join(cfx_bin_dir, "cfx5solve.exe")
@@ -504,7 +532,7 @@ def run_cfx_pipeline(
         raise ValueError("Invalid CFX convergence policy")
     if _is_cancelled(cancel_event):
         return False, None, "canceled"
-    if is_current_cfx_result(output_txt, residual_threshold):
+    if is_current_cfx_result(output_txt, residual_threshold, boundary_model=boundary_model):
         try:
             with open(output_txt, 'r') as f:
                 data = f.read().strip().split(',')
@@ -549,7 +577,27 @@ END
     #      不达标时从 RES 续算，不依赖已清理的 DEF。
     # ==========================================
     existing_out, existing_res = latest_pair(working_dir)
-    if existing_out is None and not glob.glob(os.path.join(working_dir, '*.res')):
+    has_solution = existing_out is not None or bool(glob.glob(os.path.join(working_dir, '*.res')))
+    solved_with_tip_slip = tip_slip_report_path(working_dir).is_file()
+    if has_solution and solved_with_tip_slip != (tip_options is not None):
+        solved = "启用" if solved_with_tip_slip else "未启用"
+        return False, None, (
+            f"CFX boundary-model mismatch: 该目录已有 OUT/RES 是在{solved}叶顶滑移修正时求解的，"
+            f"与当前设置不一致；请改用新的工作目录。"
+        )
+    if not has_solution and tip_options is not None:
+        print(f"[{run_id}] 正在构建叶顶间隙滑移/温度跳跃修正算例 (Shroud_TipBand)...")
+        try:
+            build_tip_slip_case(
+                working_dir, gtm_file, def_file, tip_options, p_out, cfx_bin_dir,
+                cancel_event=cancel_event, log=lambda message: print(f"[{run_id}] {message}"),
+            )
+        except TipSlipCancelled:
+            return False, None, "canceled"
+        except (TipSlipError, OSError, ValueError) as exc:
+            return False, None, f"叶顶滑移修正 .def 构建失败 (solver setup): {exc}"
+    elif not has_solution:
+        tip_slip_report_path(working_dir).unlink(missing_ok=True)
         print(f"[{run_id}] 正在合成物理边界条件 (CFX-Pre)...")
         template_cfx_path = template_cfx.replace("\\", "/")
         pre_content = f"""
@@ -636,11 +684,14 @@ write def file
                 }
             if not all(__import__('math').isfinite(v) for v in cfx_results.values()):
                 raise ValueError("Nonfinite CFX performance result")
-            _write_result_metadata(output_txt, convergence)
+            _write_result_metadata(
+                output_txt, convergence,
+                tip_slip_report=load_tip_slip_report(working_dir) if tip_options is not None else None,
+            )
             (Path(working_dir) / 'CFX_INVALID.json').unlink(missing_ok=True)
             (Path(working_dir) / 'DOE_INVALID.json').unlink(missing_ok=True)
-        
-            for f_path in [gtm_file, def_file]:
+
+            for f_path in [gtm_file, def_file, os.path.join(working_dir, SPLIT_GTM_NAME)]:
                 try:
                     if os.path.exists(f_path):
                         os.remove(f_path)
