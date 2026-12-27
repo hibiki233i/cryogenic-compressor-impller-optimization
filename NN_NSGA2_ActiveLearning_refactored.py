@@ -1366,8 +1366,13 @@ def train_regressor(
     patience: int = 40,
     random_seed: int | None = None,
     cancel_event=None,
+    save: bool = True,
 ):
-    """Train one surrogate. ``save_path=None`` writes no file (cross-validation folds)."""
+    """Train one surrogate and save it to ``save_path`` (default: the configured model file).
+
+    ``save=False`` writes nothing; cross-validation folds must not replace the model in use.
+    """
+    save_path = BEST_REG_PATH if save_path is None else save_path
     _raise_if_cancelled(cancel_event)
     if random_seed is not None:
         torch.manual_seed(int(random_seed))
@@ -1428,7 +1433,7 @@ def train_regressor(
 
     if best_state is not None:
         model.load_state_dict(best_state)
-    if save_path is not None:
+    if save:
         torch.save(model.state_dict(), save_path)
     return model, history
 
@@ -1620,6 +1625,7 @@ def run_kfold_surrogate_validation(
             Y_stop_norm,
             (Y_surr[stop_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
             save_path=None,
+            save=False,
             sample_weights_train=train_weights,
             max_epochs=cfg.cv_max_epochs,
             patience=cfg.cv_patience,

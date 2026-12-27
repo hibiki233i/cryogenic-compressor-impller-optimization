@@ -50,6 +50,13 @@ class ModelFileTests(unittest.TestCase):
         self.assertEqual((summary["cv_status"], len(folds)), ("completed", 5))
         self.assertEqual(saved.read_bytes(), b"the production model")
 
+    def test_training_without_a_path_saves_to_the_configured_model(self):
+        # Resolved when called: the default must not freeze the path known at import.
+        legacy_al.BEST_REG_PATH = str(self.root / "configured.pth")
+        x, y, w = np.zeros((4, 3)), np.zeros((4, 3)), np.zeros(4)
+        legacy_al.train_regressor(x, y, w, x, y, w, max_epochs=1, random_seed=1)
+        self.assertTrue((self.root / "configured.pth").exists())
+
     def test_trained_model_is_accepted_with_its_manifest(self):
         x, eff, pr, flow = synthetic_doe()
         frame = pd.DataFrame(x, columns=legacy_al.VAR_NAMES)
