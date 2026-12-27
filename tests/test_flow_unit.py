@@ -1,6 +1,7 @@
 """Mass flow is exported in g/s whatever unit system the case was solved in."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import pandas as pd
 
 import cfx_runner
 import NN_NSGA2_ActiveLearning_refactored as legacy_al
+import review_records
 from cfx_convergence import ReviewPolicy, digest, reject_result
 from impeller_app.config import AppConfig, RuntimeSettings, SolverPaths, WorkspacePaths
 from impeller_app.runner.external import RunnerAPI
@@ -43,6 +45,7 @@ class FlowUnitCase(unittest.TestCase):
         self.root = Path(tmp.name)
         self.run_dir = self.root / "Runs" / "Run_000"
         self.run_dir.mkdir(parents=True)
+        self.register = self.root / "review_records.csv"
 
     def outdated_cse(self) -> Path:
         """The workspace copy made before the export named its unit."""
@@ -72,12 +75,12 @@ class FlowUnitCase(unittest.TestCase):
                             "res_mtime_ns": res.stat().st_mtime_ns, **classification}}), encoding="utf-8")
         return result
 
-    def runner(self, cse) -> RunnerAPI:
+    def runner(self, cse, **runtime) -> RunnerAPI:
         (self.run_dir / "input_parameters.json").write_text(json.dumps(SAMPLE), encoding="utf-8")
         return RunnerAPI(AppConfig(
             solver=SolverPaths(powershell_exe=self.root / "pwsh.exe", geometry_script_path=self.root / "g.ps1",
                                cfx_bin_dir=self.root, template_cfx=self.root / "Base.cfx", template_cse=cse),
-            workspace=WorkspacePaths(project_root=self.root), runtime=RuntimeSettings()).resolved())
+            workspace=WorkspacePaths(project_root=self.root), runtime=RuntimeSettings(**runtime)).resolved())
 
 
 class ResultVersionTests(FlowUnitCase):
@@ -94,10 +97,10 @@ class ResultVersionTests(FlowUnitCase):
 
 
 class RecoveryTests(FlowUnitCase):
-    def recover(self):
+    def recover(self, **runtime):
         with mock.patch("cfx_runner._run_cancellable_process", side_effect=fake_cfx_post) as tools, \
                 mock.patch("cfx_runner._run_monitored_solver") as solver:
-            result = self.runner(SHIPPED_CSE).recover_runs()
+            result = self.runner(SHIPPED_CSE, **runtime).recover_runs()
         solver.assert_not_called()
         self.assertEqual([Path(call.args[0][0]).name for call in tools.call_args_list], ["cfx5post.exe"])
         self.assertEqual(result.status, "succeeded")
@@ -108,17 +111,75 @@ class RecoveryTests(FlowUnitCase):
         row = pd.read_csv(self.root / "Compressor_Training_Data.csv").iloc[0]
         self.assertAlmostEqual(row.MassFlow, 3.78)
         self.assertEqual(row.is_boundary, 0)
+        archived = {path.name for path in self.run_dir.glob("replaced_results/*/*")}
+        self.assertEqual(archived, {"CFX_Results.txt", cfx_runner.RESULT_METADATA_FILENAME})
 
-    def test_review_kg_result_is_reextracted_in_grams(self):
+    def reviewed(self):
+        """A kg/s result kept for review after its whole restart budget of 1500 iterations."""
         self.extracted("kg", 2, rms=3e-4, classification="review", review={"max_rms": 3e-4})
         (self.run_dir / "cfx_convergence_state.json").write_text(json.dumps(
             {"policy_version": 1, "extra_iterations_reserved": 1500, "attempts": []}), encoding="utf-8")
+
+    def forget_unit(self):
+        """Leave the register as written by a program version that did not name the flow unit."""
+        pd.read_csv(self.register).drop(columns="flow_unit", errors="ignore").to_csv(self.register, index=False)
+
+    def usable(self, status):
+        """(flow, is_boundary) of the rows that training and the Pareto front take from the register."""
+        rows = review_records.rows_with_status(self.register, list(SAMPLE), status)
+        return [(round(row.MassFlow, 6), row.is_boundary) for row in rows.itertuples()]
+
+    def accepted(self):
+        """The same result, accepted by a person while the program still took its flow for g/s."""
+        self.reviewed()
+        with mock.patch("cfx_runner.solved_in_grams", return_value=True):
+            runner = self.runner(SHIPPED_CSE)
+            runner.recover_runs()
+            runner.review_decision("doe", "Run_000", "accepted", "flow is steady")
+        self.forget_unit()
+
+    def assert_accepted_in_grams(self):
+        self.assertEqual(cfx_runner.cfx_result_status(self.run_dir / "CFX_Results.txt"), "success")
+        trained = pd.read_csv(self.root / "Compressor_Training_Data.csv")
+        self.assertEqual([(round(row.MassFlow, 6), row.is_boundary) for row in trained.itertuples()], [(3.78, 0)])
+        decided = pd.read_csv(self.register)[["review_status", "decision_reason"]].values.tolist()
+        self.assertEqual(decided, [["accepted", "flow is steady"]])
+        self.assertEqual(self.usable("accepted"), [])
+
+    def test_accepted_kg_result_stays_accepted_in_grams(self):
+        self.accepted()
+        self.recover()
+        self.assert_accepted_in_grams()
+
+    def test_acceptance_survives_a_failed_canceled_or_killed_extraction(self):
+        self.accepted()
+        for post in ({"return_value": 1}, {"return_value": -999}, {"side_effect": SystemExit}):
+            with mock.patch("cfx_runner._run_cancellable_process", **post), contextlib.suppress(SystemExit):
+                self.runner(SHIPPED_CSE).recover_runs()
+            self.assertEqual(self.usable("accepted"), [], post)
+        self.recover()
+        self.assert_accepted_in_grams()
+
+    def test_larger_restart_budget_does_not_solve_a_reviewed_result_again(self):
+        self.reviewed()
+        self.recover(cfx_max_extra_iterations=2000)
+        self.assertEqual(self.usable("pending"), [(3.78, 0)])
+
+    def test_review_kg_result_is_reextracted_in_grams(self):
+        self.reviewed()
         self.recover()
         self.assertTrue(pd.read_csv(self.root / "Compressor_Training_Data.csv").empty)
-        row = pd.read_csv(self.root / "review_records.csv").iloc[0]
-        self.assertEqual(row.review_status, "pending")
-        self.assertAlmostEqual(row.MassFlow, 3.78)
-        self.assertEqual(row.is_boundary, 0)
+        self.assertEqual(self.usable("pending"), [(3.78, 0)])
+
+    def test_older_register_rows_count_only_if_their_case_was_solved_in_grams(self):
+        """Recovery does not visit active-learning cases, so nothing rewrites their rows."""
+        row = {**SAMPLE, "Efficiency": 0.8, "Power": 90.0, "MassFlow": 3.78, "totalpressureratio": 2.0, "is_boundary": 0}
+        for unit, expected in (("kg", []), ("g", [(3.78, 0)])):
+            self.solved(unit, rms=3e-4)
+            review_records.record_review(self.register, list(SAMPLE), row, source="active_learning", run_id="AL_001",
+                                         case_dir=self.run_dir, review={})
+            self.forget_unit()
+            self.assertEqual(self.usable("pending"), expected, unit)
 
 
 class OutdatedTemplateTests(FlowUnitCase):
@@ -135,6 +196,15 @@ class OutdatedTemplateTests(FlowUnitCase):
         tools.assert_not_called()
         solver.assert_not_called()
         self.assertEqual(result.read_text(encoding="utf-8"), before)
+
+    def test_pipeline_refuses_it_before_a_new_solve(self):
+        with mock.patch("cfx_runner._run_cancellable_process") as tools, \
+                mock.patch("cfx_runner._run_monitored_solver") as solver, \
+                self.assertRaisesRegex(ValueError, "g/s"):
+            cfx_runner.run_cfx_pipeline(str(self.run_dir), "Run_000", p_out=12.0, n_blades=9,
+                                        cfx_bin_dir=str(self.root), template_cse=str(self.outdated_cse()))
+        tools.assert_not_called()
+        solver.assert_not_called()
 
     def test_reassessment_refuses_it(self):
         out = self.solved("kg", rms=3e-4)

@@ -3,6 +3,8 @@ import os
 import glob
 import json
 import re
+import shutil
+import tempfile
 import threading
 import time
 import signal
@@ -211,7 +213,7 @@ def require_g_s_export(template_cse):
         )
 
 
-def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None):
+def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None, any_flow_unit=False):
     """``"success"``, ``"review"`` or None for an extracted CFX result.
 
     Success needs final converged OUT/RES evidence (or a person's recorded
@@ -220,6 +222,8 @@ def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None):
     changed OUT/RES evidence or a rejection makes it unusable.
     ``boundary_model`` ("default" / "tip_slip") additionally rejects results that
     were solved with the other wall model; None keeps the historical check.
+    ``any_flow_unit`` judges the solution only: it also passes a v2 result whose flow
+    is not in g/s, which must be extracted again before its numbers are used.
     """
     if not os.path.exists(result_txt):
         return None
@@ -243,7 +247,7 @@ def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None):
         return None
     version = int(metadata.get("schema_version", 0))
     if not (
-        (version == RESULT_SCHEMA_VERSION or (version == 2 and solved_in_grams(out)))
+        (version == RESULT_SCHEMA_VERSION or (version == 2 and (any_flow_unit or solved_in_grams(out))))
         and metadata.get("total_pressure_frame") == "stationary"
         and metadata.get("total_pressure_averaging") == "massFlowAve"
     ):
@@ -630,6 +634,14 @@ def run_cfx_pipeline(
     if _is_cancelled(cancel_event):
         return False, None, "canceled"
     existing_status = cfx_result_status(output_txt, residual_threshold, boundary_model=boundary_model)
+    if existing_status is None:
+        existing_status = cfx_result_status(output_txt, residual_threshold, boundary_model=boundary_model,
+                                            any_flow_unit=True)
+        if existing_status is not None:
+            print(f"[{run_id}] 旧结果的流量不是 g/s，仅用现有 .res 重新执行 CFX-Post，收敛分级和人工决定不变。")
+            ok, post_message = _reextract(working_dir, run_id, cfx5post_exe, template_cse, n_blades, cancel_event)
+            if not ok:
+                return False, None, post_message
     if existing_status is not None:
         try:
             cfx_results = read_result_values(output_txt, n_blades)
@@ -791,6 +803,32 @@ def _post_process(working_dir, run_id, res_file, cfx5post_exe, template_cse, n_b
         return True, read_result_values(output_txt, n_blades), "Success"
     except Exception as e:
         return False, None, f"结果文件解析异常: {e}"
+
+
+def _reextract(working_dir, run_id, cfx5post_exe, template_cse, n_blades, cancel_event=None):
+    """Replace only the numbers of a result; its solution, classification and review decision stand.
+
+    CFX-Post writes beside the old result, which stays in place until the new numbers
+    are complete: a failed, canceled or killed extraction loses nothing.
+    """
+    require_g_s_export(template_cse)
+    root = Path(working_dir).resolve()
+    output_txt = root / "CFX_Results.txt"
+    meta_path = root / RESULT_METADATA_FILENAME
+    _, res = latest_pair(root)
+    with tempfile.TemporaryDirectory(dir=root, ignore_cleanup_errors=True) as scratch:
+        ok, _, message = _post_process(scratch, run_id, res, cfx5post_exe, template_cse, n_blades, cancel_event)
+        if not ok:
+            return False, message
+        archive = root / "replaced_results" / uuid.uuid4().hex
+        archive.mkdir(parents=True)
+        for old in (output_txt, meta_path):
+            shutil.copy2(old, archive)
+        # Contents only: a moved file would keep the private access rights of the temporary folder.
+        shutil.copyfile(Path(scratch) / output_txt.name, output_txt)
+    # Last, because an interrupted swap must still read as an old result.
+    atomic_json(meta_path, {**_load_result_metadata(output_txt), "schema_version": RESULT_SCHEMA_VERSION})
+    return True, message
 
 
 def reassess_unconverged_case(working_dir, run_id, n_blades=1, cfx_bin_dir=None, template_cse=None,
