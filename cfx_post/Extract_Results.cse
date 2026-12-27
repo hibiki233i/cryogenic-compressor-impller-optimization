@@ -14,7 +14,8 @@ END
 ! }
 
 !# Mass flow and static quantities
-! $massFlow = get_num(evaluate("-massFlow()\@R1 Outlet"));
+!# evaluate() answers in the case's own solution units, so the flow names g/s itself.
+! $massFlow = get_num(evaluate("-massFlow()\@R1 Outlet/ 1 [g s^-1]"));
 ! $p_static_in  = get_num(evaluate("massFlowAve(Pressure)\@R1 Inlet"));
 ! $p_static_out = get_num(evaluate("massFlowAve(Pressure)\@R1 Outlet"));
 ! $StaticPR = ($p_static_in == 0) ? 0 : ($p_static_out / $p_static_in);

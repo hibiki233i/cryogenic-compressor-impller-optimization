@@ -11,7 +11,7 @@ import uuid
 import math
 from pathlib import Path
 from cfx_convergence import (MAX_EXTRA_ITERATIONS, ReviewPolicy, inspect_out, latest_pair, restart_ccl, atomic_json,
-                             digest, reject_result, legacy_restart_budget, review_evidence)
+                             digest, reject_result, legacy_restart_budget, review_evidence, solved_in_grams)
 from tip_clearance import BOUNDARY_MODEL as TIP_SLIP_MODEL, DEFAULT_BOUNDARY_MODEL, TipSlipOptions
 from tip_clearance.pipeline import (REPORT_NAME as TIP_SLIP_REPORT_NAME, SPLIT_GTM_NAME, TipSlipCancelled,
                                     TipSlipError, build_tip_slip_case, load_report as load_tip_slip_report,
@@ -22,7 +22,9 @@ from dataclasses import dataclass
 CREATE_NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TEMPLATE_CSE = os.path.join(PROJECT_DIR, "cfx_post", "Extract_Results.cse")
-RESULT_SCHEMA_VERSION = 2
+#: v3: the CSE names g/s for the mass flow. v2 took it in the case's own solution
+#: units, which silently meant kg/s for a case solved in [kg].
+RESULT_SCHEMA_VERSION = 3
 RESULT_METADATA_FILENAME = "CFX_Results.meta.json"
 
 
@@ -192,6 +194,23 @@ def _load_result_metadata(result_txt):
     return metadata if isinstance(metadata, dict) else None
 
 
+def require_g_s_export(template_cse):
+    """Refuse a CSE whose mass flow does not name g/s.
+
+    Every workspace keeps its own copy, which a program update does not touch, while
+    this module stamps the result version whichever copy was used.
+    """
+    try:
+        text = Path(template_cse).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return  # a missing template is reported by the environment check and by CFX-Post itself
+    if not re.search(r"^!\s*\$massFlow\s*=.*\[g s\^-1\]", text, re.M):
+        raise ValueError(
+            f"CSE 模板没有把流量换算成 g/s（算例按 [kg] 求解时会写出 kg/s）：{template_cse}。"
+            f"请用程序自带的 {DEFAULT_TEMPLATE_CSE} 替换它。"
+        )
+
+
 def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None):
     """``"success"``, ``"review"`` or None for an extracted CFX result.
 
@@ -222,8 +241,9 @@ def cfx_result_status(result_txt, residual_threshold=1e-4, boundary_model=None):
         return None
     if boundary_model is not None and metadata.get("boundary_model", DEFAULT_BOUNDARY_MODEL) != boundary_model:
         return None
+    version = int(metadata.get("schema_version", 0))
     if not (
-        int(metadata.get("schema_version", 0)) == RESULT_SCHEMA_VERSION
+        (version == RESULT_SCHEMA_VERSION or (version == 2 and solved_in_grams(out)))
         and metadata.get("total_pressure_frame") == "stationary"
         and metadata.get("total_pressure_averaging") == "massFlowAve"
     ):
@@ -624,10 +644,10 @@ def run_cfx_pipeline(
             print(f"[{run_id}] 结果文件存在但读取失败（{e}），将重新执行后处理。")
     elif os.path.exists(output_txt):
         print(
-            f"[{run_id}] 发现旧版结果文件（缺少 stationary-frame v{RESULT_SCHEMA_VERSION} "
-            "元数据），将使用现有 .res 重新执行 CFX-Post。"
+            f"[{run_id}] 发现旧版或已失效的结果文件（当前结果格式为 v{RESULT_SCHEMA_VERSION}），"
+            "将使用现有 .res 重新执行 CFX-Post。"
         )
- 
+    require_g_s_export(template_cse)
 
     # ==========================================
     # 0-B. 动态生成覆盖背压的 CCL 文件
@@ -813,6 +833,7 @@ def reassess_unconverged_case(working_dir, run_id, n_blades=1, cfx_bin_dir=None,
         return False, None, "canceled"
     cfx_bin_dir = cfx_bin_dir or _env_or_default("IMPELLER_CFX_BIN_DIR", r"D:\ANSYS Inc\v251\CFX\bin")
     template_cse = template_cse or _env_or_default("IMPELLER_TEMPLATE_CSE", DEFAULT_TEMPLATE_CSE)
+    require_g_s_export(template_cse)
     ok, results, message = _post_process(str(root), run_id, res, os.path.join(cfx_bin_dir, "cfx5post.exe"),
                                          template_cse, n_blades, cancel_event)
     if not ok:

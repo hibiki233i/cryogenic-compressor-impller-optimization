@@ -52,7 +52,8 @@ BOUNDYR 用来给低温压缩机的叶轮找到更好的几何形状。它的思
 真实运行前，需要准备这些文件，并在界面"环境"页填好路径（`windows-app-config.template.json` 是一份路径清单示例）：
 
 - CFX 模板（`.cfx`）
-- 结果提取脚本模板（`.cse`；仓库里的 `cfx_post/Extract_Results.cse` 可作参考）
+- 结果提取脚本模板（`.cse`；请使用仓库里的 `cfx_post/Extract_Results.cse`。更新程序后，工作目录里的旧副本也要一起替换，
+  流量没有写明 `[g s^-1]` 的旧副本会被程序拒绝）
 - CFturbo 基础工程（`.cft`）和批处理模板（`.cft-batch`）
 - 工作目录：保存样本、运行结果和训练数据的位置
 

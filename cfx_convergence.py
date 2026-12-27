@@ -99,6 +99,13 @@ def read_tail(path):
         stream.seek(max(0, Path(path).stat().st_size - 1024 * 1024))
         return stream.read().decode('utf-8', errors='replace')
 
+def solved_in_grams(out):
+    """Whether the CCL echoed at the top of the OUT sets ``Mass Units = [g]``."""
+    with Path(out).open('rb') as stream:
+        head = stream.read(1024 * 1024).decode('utf-8', errors='replace')
+    match = re.search(r'^\s*Mass Units\s*=\s*\[([^\]]+)\]', head, re.M)
+    return match is not None and match[1].strip() == 'g'
+
 def parse_iterations(text):
     starts = list(ITERATION.finditer(text)); blocks = []
     for i, match in enumerate(starts):

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from cfx_convergence import REQUIRED
+from cfx_runner import RESULT_SCHEMA_VERSION
 from design_variables import DEFAULT_VARIABLE_SPECS, variable_names, write_performance_data_metadata
 from impeller_app.config import AppConfig, WorkspacePaths
 from impeller_app.core.analysis import AnalysisReader, correlations, blade_groups, prediction_metrics, verified_pairs, filter_observations
@@ -161,7 +162,7 @@ class ReviewCoreTests(unittest.TestCase):
         out.write_text(text)
         (case / "result.res").write_bytes(b"unit-test-fixture")
         (case / "CFX_Results.txt").write_text("0.75,1.1,10,0.36,1.4")
-        (case / "CFX_Results.meta.json").write_text(json.dumps({"schema_version": 2, "total_pressure_frame": "stationary", "total_pressure_averaging": "massFlowAve"}))
+        (case / "CFX_Results.meta.json").write_text(json.dumps({"schema_version": RESULT_SCHEMA_VERSION, "total_pressure_frame": "stationary", "total_pressure_averaging": "massFlowAve"}))
         record = CaseRecord("doe", case.name, case, exists=True)
         detail = CaseReader(self.config).detail(record)
         self.assertEqual(detail.result_state, "verified")

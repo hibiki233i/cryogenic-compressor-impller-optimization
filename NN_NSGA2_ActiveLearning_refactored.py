@@ -28,7 +28,7 @@ from pymoo.core.problem import Problem
 from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.optimize import minimize
 from pymoo.indicators.hv import HV
-from cfx_runner import run_cfx_pipeline
+from cfx_runner import require_g_s_export, run_cfx_pipeline
 from tip_clearance import case_options, turbogrid_template_for_case
 from impeller_app.core.artifacts import data_digest, stage_info, write_model_manifest
 from cfx_convergence import digest, atomic_json, ReviewPolicy
@@ -1367,7 +1367,7 @@ def train_regressor(
     random_seed: int | None = None,
     cancel_event=None,
 ):
-    save_path = BEST_REG_PATH if save_path is None else save_path
+    """Train one surrogate. ``save_path=None`` writes no file (cross-validation folds)."""
     _raise_if_cancelled(cancel_event)
     if random_seed is not None:
         torch.manual_seed(int(random_seed))
@@ -3313,6 +3313,8 @@ def main_multiobjective_active_learning(
     cancel_event=None,
 ):
     _raise_if_cancelled(cancel_event)
+    if CFX_POST_TEMPLATE:
+        require_g_s_export(CFX_POST_TEMPLATE)
     # -------------------------------------------------------------------------
     # 0. 读取并清洗数据
     # -------------------------------------------------------------------------
