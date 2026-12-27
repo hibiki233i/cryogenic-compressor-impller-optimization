@@ -28,7 +28,7 @@ from pymoo.core.problem import Problem
 from pymoo.algorithms.moo.nsga2 import NSGA2
 from pymoo.optimize import minimize
 from pymoo.indicators.hv import HV
-from cfx_runner import run_cfx_pipeline
+from cfx_runner import require_g_s_export, run_cfx_pipeline
 from tip_clearance import case_options, turbogrid_template_for_case
 from impeller_app.core.artifacts import data_digest, stage_info, write_model_manifest
 from cfx_convergence import digest, atomic_json, ReviewPolicy
@@ -1366,7 +1366,12 @@ def train_regressor(
     patience: int = 40,
     random_seed: int | None = None,
     cancel_event=None,
+    save: bool = True,
 ):
+    """Train one surrogate and save it to ``save_path`` (default: the configured model file).
+
+    ``save=False`` writes nothing; cross-validation folds must not replace the model in use.
+    """
     save_path = BEST_REG_PATH if save_path is None else save_path
     _raise_if_cancelled(cancel_event)
     if random_seed is not None:
@@ -1428,7 +1433,7 @@ def train_regressor(
 
     if best_state is not None:
         model.load_state_dict(best_state)
-    if save_path is not None:
+    if save:
         torch.save(model.state_dict(), save_path)
     return model, history
 
@@ -1620,6 +1625,7 @@ def run_kfold_surrogate_validation(
             Y_stop_norm,
             (Y_surr[stop_idx, 2] < BOUNDARY_FLOW_G_S).astype(float),
             save_path=None,
+            save=False,
             sample_weights_train=train_weights,
             max_epochs=cfg.cv_max_epochs,
             patience=cfg.cv_patience,
@@ -3313,6 +3319,8 @@ def main_multiobjective_active_learning(
     cancel_event=None,
 ):
     _raise_if_cancelled(cancel_event)
+    if CFX_POST_TEMPLATE:
+        require_g_s_export(CFX_POST_TEMPLATE)
     # -------------------------------------------------------------------------
     # 0. 读取并清洗数据
     # -------------------------------------------------------------------------

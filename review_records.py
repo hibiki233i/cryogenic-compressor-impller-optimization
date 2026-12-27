@@ -25,7 +25,7 @@ from typing import Mapping, Sequence
 
 import pandas as pd
 
-from cfx_convergence import atomic_json
+from cfx_convergence import atomic_json, latest_pair, solved_in_grams
 from cfx_runner import RESULT_METADATA_FILENAME, cfx_result_status
 
 PENDING, ACCEPTED, REJECTED = "pending", "accepted", "rejected"
@@ -33,9 +33,10 @@ DECISIONS = {ACCEPTED, REJECTED}
 OUTPUT_COLUMNS = ["Efficiency", "PressureRatio", "Power", "MassFlow", "totalpressureratio", "is_boundary"]
 #: Outputs a usable training label needs; PressureRatio (static) is recorded for review only.
 LABEL_COLUMNS = ["Efficiency", "totalpressureratio", "Power", "MassFlow", "is_boundary"]
+FLOW_UNIT = "g/s"
 META_COLUMNS = ["source", "run_id", "review_status", "case_dir", "max_rms", "rms_limit", "threshold",
                 "equations_above_threshold", "warnings", "out_sha256", "recorded_at_utc",
-                "decided_at_utc", "decision_reason"]
+                "decided_at_utc", "decision_reason", "flow_unit"]
 
 
 def _timestamp() -> str:
@@ -93,6 +94,7 @@ def record_review(
         "recorded_at_utc": _timestamp(),
         "decided_at_utc": "",
         "decision_reason": "",
+        "flow_unit": FLOW_UNIT,
         **{name: float(row[name]) for name in variable_names},
         **{name: float(row.get(name, float("nan"))) for name in OUTPUT_COLUMNS},
     }
@@ -106,6 +108,14 @@ def record_review(
     merged = merged.drop_duplicates(subset=["source", "run_id"], keep="last")
     _write(path, merged)
     return record
+
+
+def _flow_is_in_g_s(row: Mapping) -> bool:
+    """A row written before the unit was named holds whatever unit its case was solved in."""
+    if row.get("flow_unit") == FLOW_UNIT:
+        return True
+    out, _ = latest_pair(str(row["case_dir"]))
+    return out is not None and solved_in_grams(out)
 
 
 def _finite_rows(frame: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
@@ -124,13 +134,14 @@ def rows_with_status(
     status: str,
     sources: Sequence[str] | None = None,
 ) -> pd.DataFrame:
-    """Rows in one review state with finite variables and outputs (newest record per run)."""
+    """Rows in one review state with a flow in g/s and finite variables and outputs (newest record per run)."""
     frame = load_review_records(csv_path)
     if frame.empty:
         return frame
     frame = frame[frame.review_status == status]
     if sources is not None:
         frame = frame[frame.source.isin(list(sources))]
+    frame = frame.loc[[_flow_is_in_g_s(row) for row in frame.to_dict("records")]]
     return _finite_rows(frame, list(variable_names) + LABEL_COLUMNS)
 
 

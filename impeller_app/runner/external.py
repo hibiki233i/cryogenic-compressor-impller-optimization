@@ -19,7 +19,7 @@ from ..config import AppConfig, review_policy_dict
 from ..models import TaskResult, TaskUpdate
 from cfx_convergence import ReviewPolicy
 from cfx_runner import (RESULT_METADATA_FILENAME, cfx_result_status, is_current_cfx_result, read_result_values,
-                        reassess_unconverged_case, run_cfx_pipeline)
+                        reassess_unconverged_case, require_g_s_export, run_cfx_pipeline)
 import review_records
 from tip_clearance import (
     BOUNDARY_MODEL as TIP_SLIP_MODEL,
@@ -251,6 +251,10 @@ class RunnerAPI:
             checks[f"cfx_exe_{idx}"] = exe
 
         missing = {name: str(path) for name, path in checks.items() if not Path(path).exists()}
+        try:
+            require_g_s_export(cfg.solver.template_cse)
+        except ValueError as exc:
+            missing["template_cse"] = str(exc)
         tip_checked, tip_problems = self.validate_tip_slip()
         missing.update(tip_problems)
         if missing:
@@ -507,7 +511,7 @@ class RunnerAPI:
             elif list(run_dir.glob("*.res")):
                 _emit(
                     progress_callback,
-                    f"{run_dir.name}: result is missing or uses the legacy total-pressure definition; "
+                    f"{run_dir.name}: result is missing or outdated (total-pressure definition or flow unit); "
                     "checking final RMS and resuming from RES if needed before CFX-Post...",
                 )
                 cfx_result = self.run_cfx_case(

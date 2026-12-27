@@ -14,6 +14,7 @@ import numpy as np
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import MinMaxScaler
 
+from cfx_runner import RESULT_SCHEMA_VERSION
 from design_variables import (
     PERFORMANCE_DATA_SCHEMA_VERSION,
     TOTAL_PRESSURE_DEFINITION,
@@ -191,7 +192,7 @@ class ImpellerAppTests(unittest.TestCase):
             (run_dir / "CFX_Results.meta.json").write_text(
                 json.dumps(
                     {
-                        "schema_version": 2,
+                        "schema_version": RESULT_SCHEMA_VERSION,
                         "total_pressure_frame": "stationary",
                         "total_pressure_averaging": "massFlowAve",
                     }
